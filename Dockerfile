@@ -6,6 +6,7 @@ WORKDIR /app
 COPY package.json ./
 COPY extract_individual_matches.js ./
 COPY ettu_results.js ./
+COPY dakar_results.js ./
 COPY ettu_history_registry.js ./
 COPY ettu_webgen_results.js ./
 COPY ettu_archive_results.js ./

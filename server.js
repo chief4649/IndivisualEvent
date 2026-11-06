@@ -1399,6 +1399,7 @@ function resolveEventId(source, eventId) {
 
 function getWttEventUrl(eventId, sourceHint = "", eventName = "") {
   const normalizedId = String(eventId || "").trim();
+  if (normalizedId === "DAKAR2026") return applyWttEventMetadataOverride(normalizedId, {}).eventUrl;
   if (!normalizedId) {
     return "";
   }
@@ -2023,6 +2024,10 @@ function resolveLifecycleStatus(startDate, endDate, fallbackStatus = "unknown", 
 async function fetchEventMeta(eventId, source = "wtt") {
   const normalizedSource = normalizeSource(source);
   const normalizedId = resolveEventId(normalizedSource, eventId);
+  if (normalizedSource === "wtt" && normalizedId === "DAKAR2026") {
+    return { ...applyWttEventMetadataOverride(normalizedId, {}), event: normalizedId,
+      archived: getStoredArchivedEventIds().has(normalizedId), status: "finished" };
+  }
   const ettu = normalizedSource === "wtt" ? getEttuHistoryMetadata(normalizedId) : null;
   if (ettu) {
     return { ...ettu, source: normalizedSource, event: normalizedId,

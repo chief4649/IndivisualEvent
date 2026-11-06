@@ -17538,5 +17538,17 @@
     "source": "ittf",
     "series": "Para",
     "verifiedAt": "2026-07-09T00:29:48.422Z"
+  },
+  "DAKAR2026": {
+    "event": "DAKAR2026",
+    "eventName": "Dakar 2026 Youth Olympic Games",
+    "eventUrl": "https://www.olympics.com/en/dakar-2026/schedule-results#/en/Comp/DetailedScheduleByEvent?sportCode=TTE",
+    "startDate": "2026-10-31",
+    "endDate": "2026-11-05",
+    "dateLabel": "2026/10/31-11/5",
+    "archived": true,
+    "status": "finished",
+    "source": "wtt",
+    "series": "Youth"
   }
 }

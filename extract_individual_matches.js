@@ -3222,6 +3222,12 @@ function getWttPayloadFormat(payload) {
 
 function isWttPayloadSourceCompatible(payload, eventId, options = {}) {
   const eventIdText = String(eventId || "").trim();
+  if (eventIdText === "DAKAR2026") {
+    return Array.isArray(payload) && payload.length > 0 && payload.every(match =>
+      match.eventId === eventIdText && match.recordSource === "dakar2026" &&
+      /^TTE[MWX]/.test(match.documentCode) &&
+      /^(?:2026-10-31|2026-11-0[1-5])/.test(match.startDateLocal || ""));
+  }
   if (/^ETTU/i.test(eventIdText)) {
     const config = getEttuHistoryEvent(eventIdText);
     return Boolean(config) && Array.isArray(payload) && payload.length > 0 && payload.every((match) => (
@@ -4236,6 +4242,10 @@ async function getWttEventLifecycleMeta(eventId, options = {}) {
 }
 
 async function fetchWttOfficialResults(eventId, take, options = {}) {
+  if (String(eventId).toUpperCase() === "DAKAR2026") {
+    const matches = await require("./dakar_results").fetchDakarResults();
+    return matches.map(match => ({ ...match, roundKey: normalizeRound(match.roundLabel) }));
+  }
   if (/^ETTU/i.test(String(eventId))) {
     const config = getEttuHistoryEvent(eventId);
     if (!config) throw new Error(`Unverified ETTU event identity: ${eventId}`);

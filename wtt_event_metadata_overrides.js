@@ -5,6 +5,11 @@ const { getEttuHistoryMetadata } = require("./ettu_history_registry");
 // Official calendar corrections that must take precedence over stale runtime
 // copies of the generated WTT date and search indexes.
 const WTT_EVENT_METADATA_OVERRIDES = Object.freeze({
+  DAKAR2026: Object.freeze({
+    eventName: "Dakar 2026 Youth Olympic Games", startDate: "2026-10-31", endDate: "2026-11-05",
+    dateLabel: "2026/10/31-11/5", eventUrl: require("./dakar_results").EVENT_URL,
+    resultSource: "dakar2026", source: "wtt",
+  }),
   "5440": Object.freeze({
     eventName: "ETTU European Individual Championships Ljubljana 2026",
     startDate: "2026-10-11",
