@@ -4269,6 +4269,21 @@ async function fetchWttOfficialResults(eventId, take, options = {}) {
     }
     return payload;
   }
+  if (seed.resultSource === "xtresults") {
+    const url = new URL("https://wtt-website-api-vm-frontdoor-hhaec5epbhdyfugz.a01.azurefd.net/liveeventsapi/api/cms/GetOfficialResult");
+    url.searchParams.set("EventId", String(eventId));
+    url.searchParams.set("include_match_card", "true");
+    url.searchParams.set("take", String(DEFAULT_TAKE));
+    if (options.refreshWttApi) url.searchParams.set("_cacheBust", String(Date.now()));
+    const payload = await fetchJson(url.toString(), {
+      headers: { ...WTT_API_HEADERS, origin: "https://xtresults.ittf.com", referer: "https://xtresults.ittf.com/" },
+      timeoutMs: 20000,
+    });
+    if (!Array.isArray(payload) || !isWttPayloadDateCompatible(payload, eventId, options)) {
+      throw new Error(`ITTF result payload does not match event ${eventId}`);
+    }
+    return payload;
+  }
   if (seed.resultSource === "south-american-games-2026") {
     const payload = await fetchAsianGames2026OfficialResults(eventId, {
       champ: "JSUD2026",

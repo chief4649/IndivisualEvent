@@ -37,6 +37,8 @@ function loadEventUrlResolver() {
 test("WTT event 5440 uses its ETTU public URL without changing TTE5440 or 5449", () => {
   const getWttEventUrl = loadEventUrlResolver();
 
+  assert.equal(getWttEventUrl("3378", "wtt"), "https://xtresults.ittf.com/teamseventInfo?selectedTab=Overview&eventId=3378");
+
   assert.equal(getWttEventUrl("5440", "wtt"), "https://www.ettu.tv/events/167/4/1/5/5");
   assert.equal(
     getWttEventUrl("TTE5440", "ittf"),

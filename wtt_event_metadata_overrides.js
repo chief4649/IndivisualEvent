@@ -5,6 +5,12 @@ const { getEttuHistoryMetadata } = require("./ettu_history_registry");
 // Official calendar corrections that must take precedence over stale runtime
 // copies of the generated WTT date and search indexes.
 const WTT_EVENT_METADATA_OVERRIDES = Object.freeze({
+  "3378": Object.freeze({
+    eventName: "ITTF Mixed Team World Cup Chengdu 2026",
+    startDate: "2026-11-29", endDate: "2026-12-06", dateLabel: "2026/11/29-12/6",
+    eventUrl: "https://xtresults.ittf.com/teamseventInfo?selectedTab=Overview&eventId=3378",
+    resultSource: "xtresults", source: "wtt",
+  }),
   DAKAR2026: Object.freeze({
     eventName: "Dakar 2026 Youth Olympic Games", startDate: "2026-10-31", endDate: "2026-11-05",
     dateLabel: "2026/10/31-11/5", eventUrl: require("./dakar_results").EVENT_URL,

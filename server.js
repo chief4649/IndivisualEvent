@@ -139,6 +139,7 @@ const WTT_EVENT_ID_ALIASES = {
   "3440": "TTE3440",
 };
 const WTT_EVENT_PUBLIC_URLS = {
+  "3378": "https://xtresults.ittf.com/teamseventInfo?selectedTab=Overview&eventId=3378",
   "2628": "https://asia.ittf.com/eventInfo?eventId=2628",
   "3473": "https://results.asiangames2026.org/#/discipline/TTE/reports",
   "2587": "https://www.ittf.com/competitions_temp/competitions2.asp?Competition_ID=2587&category=WTTC",
