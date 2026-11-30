@@ -641,7 +641,7 @@ function normalizeCategory(value) {
   }
 
   if (text.includes("mixed")) {
-    return { gender: "mixed", discipline: "mixed", categoryName: null, isExactCategory: false };
+    return { gender: "mixed", discipline: normalizeDiscipline(text), categoryName: null, isExactCategory: false };
   }
 
   return {
