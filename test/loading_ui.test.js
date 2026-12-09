@@ -1,0 +1,157 @@
+"use strict";
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+function element() {
+  const attributes = new Map();
+  const node = {
+    children: [], value: "", disabled: false, textContent: "", className: "",
+    appendChild(child) { this.children.push(child); return child; },
+    replaceChildren(...children) { this.children = children; },
+    setAttribute(key, value) { attributes.set(key, String(value)); },
+    getAttribute(key) { return attributes.get(key) ?? null; },
+    removeAttribute(key) { attributes.delete(key); },
+    addEventListener() {},
+    querySelectorAll() { return []; },
+  };
+  node.classList = {
+    add(name) { node.className += ` ${name}`; },
+    remove(name) { node.className = node.className.split(/\s+/).filter(item => item !== name).join(" "); },
+    toggle(name, enabled) { if (enabled) this.add(name); else this.remove(name); },
+  };
+  Object.defineProperty(node, "innerHTML", {
+    get() { return ""; }, set() { this.children = []; this.textContent = ""; },
+  });
+  return node;
+}
+
+function setup() {
+  const nodes = new Map();
+  const get = id => {
+    if (!nodes.has(id)) nodes.set(id, element());
+    return nodes.get(id);
+  };
+  const form = get("query-form");
+  form.querySelector = () => get("submit");
+  form.elements = { namedItem: name => get(`field:${name}`) };
+  const html = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
+  const script = html.match(/<script>([\s\S]*?)<\/script>/)[1].replace("      initializeFromUrl();", "");
+  const context = vm.createContext({
+    document: { getElementById: get, createElement: element },
+    location: { search: "" }, history: { replaceState() {} },
+    URLSearchParams, AbortController, setTimeout, clearTimeout,
+    FormData: class extends Map { constructor() { super(); } }, console: {error() {}},
+  });
+  vm.runInContext(script, context);
+  return {get, context, run: code => vm.runInContext(code, context)};
+}
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return {promise, resolve, reject};
+}
+
+test("main output prevents duplicate requests and restores loading state after success/error", async () => {
+  const {get, context, run} = setup();
+  for (const fails of [false, true]) {
+    const pending = deferred();
+    let calls = 0;
+    context.fetch = () => { calls += 1; return pending.promise; };
+    context.readJsonResponse = async () => ({output: "result", meta: {returnedMatches: 1, fetchedMatches: 1, availableRounds: []}});
+    const result = run("runQuery()");
+    assert.equal(get("submit").disabled, true);
+    await run("runQuery()");
+    assert.equal(calls, 1);
+    if (fails) pending.reject(new Error("network failure"));
+    else pending.resolve({ok: true});
+    await result;
+    assert.equal(get("submit").disabled, false);
+    assert.notEqual(get("output").getAttribute("aria-busy"), "true");
+    assert.doesNotMatch(get("status").className, /is-loading/);
+  }
+});
+
+test("outdated event search cannot clear a newer spinner or repopulate cleared input", async () => {
+  const {get, context, run} = setup();
+  const pending = [];
+  context.fetch = () => { const item = deferred(); pending.push(item); return item.promise; };
+  context.readJsonResponse = async () => ({events: []});
+  get("event-search-input").value = "old";
+  const old = run("loadEventSearchResults()");
+  get("event-search-input").value = "new";
+  const newer = run("loadEventSearchResults()");
+  pending[0].resolve({ok: true}); await old;
+  assert.equal(get("event-search-results").getAttribute("aria-busy"), "true");
+  get("event-search-input").value = "";
+  await run("loadEventSearchResults()");
+  pending[1].resolve({ok: true}); await newer;
+  assert.notEqual(get("event-search-results").getAttribute("aria-busy"), "true");
+  assert.equal(get("event-search-results").children.length, 0);
+});
+
+test("career loading clears on success and failure", async () => {
+  const {get, context, run} = setup();
+  for (const fails of [false, true]) {
+    const pending = deferred();
+    context.fetchWithTimeout = () => pending.promise;
+    context.readJsonResponse = async () => ({events: []});
+    const result = run('loadPlayerRecords({name: "TEST"})');
+    assert.equal(get("player-records").getAttribute("aria-busy"), "true");
+    assert.match(get("player-records").children[0].className, /is-loading/);
+    if (fails) pending.reject(new Error("career failure"));
+    else pending.resolve({ok: true});
+    if (fails) await assert.rejects(result, /career failure/);
+    else await result;
+    assert.notEqual(get("player-records").getAttribute("aria-busy"), "true");
+    assert.ok(get("player-records").children.every(child => !child.className.includes("is-loading")));
+  }
+});
+
+test("candidate search failures remove their spinners", async () => {
+  const {get, context, run} = setup();
+  const fail = async () => { throw new Error("candidate failure"); };
+  context.fetch = fail;
+  context.fetchWithTimeout = fail;
+  for (const [id, call] of [
+    ["event-search-results", "loadEventSearchResults()"],
+    ["player-search-results", "loadPlayerSearchResults()"],
+    ["head-to-head-player-a-results", 'loadHeadToHeadPlayerCandidates("a")'],
+    ["head-to-head-player-b-results", 'loadHeadToHeadPlayerCandidates("b")'],
+  ]) {
+    get("event-search-input").value = "test";
+    get("player-search-input").value = "test";
+    get("head-to-head-player-a").value = "test";
+    get("head-to-head-player-b").value = "test";
+    await assert.rejects(run(call), /candidate failure/);
+    assert.notEqual(get(id).getAttribute("aria-busy"), "true");
+    assert.ok(get(id).children.every(child => !child.className.includes("is-loading")));
+  }
+});
+
+test("H2H deduplicates requests and releases the button even if preparation fails", async () => {
+  const {get, context, run} = setup();
+  get("head-to-head-player-a").value = "A";
+  get("head-to-head-player-b").value = "B";
+  for (const fails of [false, true]) {
+    const pending = deferred();
+    let starts = 0;
+    context.waitForHeadToHeadQueryWorkerReady = () => { starts += 1; return pending.promise; };
+    context.requestHeadToHeadData = async () => ({events: [], summary: {}});
+    const result = run("loadHeadToHead()");
+    assert.equal(get("head-to-head-run").disabled, true);
+    await run("loadHeadToHead()");
+    assert.equal(starts, 1);
+    if (fails) pending.reject(new Error("preparation failure"));
+    else pending.resolve();
+    if (fails) await assert.rejects(result, /preparation failure/);
+    else await result;
+    assert.equal(get("head-to-head-run").disabled, false);
+    assert.notEqual(get("head-to-head-results").getAttribute("aria-busy"), "true");
+    assert.ok(get("head-to-head-results").children.every(child => !child.className.includes("is-loading")));
+  }
+});

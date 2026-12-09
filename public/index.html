@@ -386,6 +386,32 @@
         line-height: 1.6;
       }
 
+      .is-loading::before {
+        content: "";
+        display: inline-block;
+        width: 14px;
+        height: 14px;
+        margin-right: 8px;
+        vertical-align: -2px;
+        border: 2px solid currentColor;
+        border-right-color: transparent;
+        border-radius: 50%;
+        animation: loading-spin 0.7s linear infinite;
+      }
+
+      @keyframes loading-spin {
+        to { transform: rotate(360deg); }
+      }
+
+      button:disabled {
+        opacity: 0.65;
+        cursor: wait;
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .is-loading::before { animation: none; }
+      }
+
       .player-records {
         display: grid;
         gap: 12px;
@@ -672,7 +698,7 @@
         </aside>
 
         <section class="panel">
-          <p class="status" id="status">準備できました。</p>
+          <p class="status" id="status" role="status" aria-live="polite">準備できました。</p>
           <div class="result-meta" id="meta"></div>
           <div class="output-wrap">
             <button class="copy-output" type="button" id="copy-button" aria-label="出力をコピー" title="コピー">
@@ -853,6 +879,7 @@
       const headToHeadPlayerAResults = document.getElementById("head-to-head-player-a-results");
       const headToHeadPlayerBResults = document.getElementById("head-to-head-player-b-results");
       const headToHeadRun = document.getElementById("head-to-head-run");
+      const mainSubmitButton = form.querySelector('button[type="submit"]');
       const headToHeadSummary = document.getElementById("head-to-head-summary");
       const headToHeadResults = document.getElementById("head-to-head-results");
       const categorySelect = form.elements.namedItem("category");
@@ -867,12 +894,29 @@
       let roundRequestId = 0;
       let eventSearchRequestId = 0;
       let playerSearchRequestId = 0;
+      let playerRecordsRequestId = 0;
       let headToHeadPlayerARequestId = 0;
       let headToHeadPlayerBRequestId = 0;
       const headToHeadPlayerSearchCache = new Map();
       const headToHeadPlayerSearchControllers = { a: null, b: null };
       let selectedHeadToHeadPlayerA = null;
       let selectedHeadToHeadPlayerB = null;
+      let headToHeadRequestId = 0;
+      let mainQueryRunning = false;
+      let headToHeadRunning = false;
+
+      function makeLoadingStatus(label) {
+        const node = document.createElement("div");
+        node.className = "player-search-empty is-loading";
+        node.textContent = label;
+        node.setAttribute("role", "status");
+        node.setAttribute("aria-live", "polite");
+        return node;
+      }
+
+      function setBusy(area, busy) {
+        area.setAttribute("aria-busy", String(busy));
+      }
       let eventRefreshTimer = null;
       let lastBackgroundErrorMessage = "";
       let lastBackgroundErrorAt = 0;
@@ -896,6 +940,7 @@
 
       function setStatus(message) {
         status.textContent = message;
+        status.classList.toggle("is-loading", Boolean(mainQueryRunning));
       }
 
       function setAdminStatus(message) {
@@ -1050,7 +1095,9 @@
 
               button.addEventListener("click", () => {
                 form.elements.namedItem("event").value = item.event;
+                eventSearchRequestId += 1;
                 eventSearchResults.innerHTML = "";
+                setBusy(eventSearchResults, false);
                 refreshEventDependentUi();
               });
 
@@ -1064,21 +1111,30 @@
       async function loadEventSearchResults() {
         const sourceValue = form.elements.namedItem("source")?.value?.trim() || "wtt";
         const query = eventSearchInput.value.trim();
+        const requestId = ++eventSearchRequestId;
         if (!query) {
           eventSearchResults.innerHTML = "";
+          setBusy(eventSearchResults, false);
           return;
         }
 
-        const requestId = ++eventSearchRequestId;
-        const response = await fetch(`/api/events/search?source=${encodeURIComponent(sourceValue)}&q=${encodeURIComponent(query)}`);
-        const data = await readJsonResponse(response, "大会候補の読み込みに失敗しました。");
-        if (!response.ok) {
-          throw new Error(data.error || "大会候補の読み込みに失敗しました。");
+        eventSearchResults.replaceChildren(makeLoadingStatus("大会候補を検索しています。"));
+        setBusy(eventSearchResults, true);
+        try {
+          const response = await fetch(`/api/events/search?source=${encodeURIComponent(sourceValue)}&q=${encodeURIComponent(query)}`);
+          const data = await readJsonResponse(response, "大会候補の読み込みに失敗しました。");
+          if (!response.ok) {
+            throw new Error(data.error || "大会候補の読み込みに失敗しました。");
+          }
+          if (requestId !== eventSearchRequestId) return;
+          renderEventSearchResults(data.events || []);
+        } catch (error) {
+          if (requestId !== eventSearchRequestId) return;
+          eventSearchResults.replaceChildren();
+          throw error;
+        } finally {
+          if (requestId === eventSearchRequestId) setBusy(eventSearchResults, false);
         }
-        if (requestId !== eventSearchRequestId) {
-          return;
-        }
-        renderEventSearchResults(data.events || []);
       }
 
       function renderPlayerSearchResults(data) {
@@ -1115,6 +1171,8 @@
           button.appendChild(meta);
 
           button.addEventListener("click", () => {
+            playerSearchRequestId += 1;
+            setBusy(playerSearchResults, false);
             playerSearchInput.value = lineText;
             playerSearchResults.innerHTML = "";
             loadPlayerRecords(item).catch(reportBackgroundError);
@@ -1154,6 +1212,10 @@
           button.appendChild(meta);
 
           button.addEventListener("click", () => {
+            if (target === "a") headToHeadPlayerARequestId += 1;
+            else headToHeadPlayerBRequestId += 1;
+            headToHeadPlayerSearchControllers[target]?.abort();
+            setBusy(resultsEl, false);
             const selected = {
               name: item.name || "",
               translatedName: item.translatedName || "",
@@ -1177,6 +1239,9 @@
         const resultsEl = target === "a" ? headToHeadPlayerAResults : headToHeadPlayerBResults;
         const query = inputEl.value.trim();
         const requestId = target === "a" ? ++headToHeadPlayerARequestId : ++headToHeadPlayerBRequestId;
+        const isCurrent = () => target === "a"
+          ? requestId === headToHeadPlayerARequestId
+          : requestId === headToHeadPlayerBRequestId;
         headToHeadPlayerSearchControllers[target]?.abort();
         headToHeadPlayerSearchControllers[target] = null;
         if (target === "a") {
@@ -1186,6 +1251,7 @@
         }
         if (!query) {
           resultsEl.innerHTML = "";
+          setBusy(resultsEl, false);
           return;
         }
 
@@ -1193,9 +1259,12 @@
         const cached = headToHeadPlayerSearchCache.get(cacheKey);
         if (cached) {
           renderHeadToHeadPlayerCandidates(target, cached);
+          setBusy(resultsEl, false);
           return;
         }
 
+        resultsEl.replaceChildren(makeLoadingStatus("選手候補を検索しています。"));
+        setBusy(resultsEl, true);
         const controller = new AbortController();
         headToHeadPlayerSearchControllers[target] = controller;
         try {
@@ -1207,20 +1276,21 @@
           if (!response.ok) {
             throw new Error(data.error || "Head To Head の選手候補の読み込みに失敗しました。");
           }
-          if (
-            (target === "a" && requestId !== headToHeadPlayerARequestId) ||
-            (target === "b" && requestId !== headToHeadPlayerBRequestId)
-          ) {
-            return;
-          }
+          if (!isCurrent()) return;
           headToHeadPlayerSearchCache.set(cacheKey, data);
           renderHeadToHeadPlayerCandidates(target, data);
         } catch (error) {
           if (error?.name === "AbortError") {
             return;
           }
+          if (isCurrent()) {
+            resultsEl.replaceChildren();
+          } else {
+            return;
+          }
           throw error;
         } finally {
+          if (isCurrent()) setBusy(resultsEl, false);
           if (headToHeadPlayerSearchControllers[target] === controller) {
             headToHeadPlayerSearchControllers[target] = null;
           }
@@ -1295,11 +1365,11 @@
       }
 
       async function loadPlayerRecords(item) {
+        const requestId = ++playerRecordsRequestId;
         playerRecords.innerHTML = "";
-        const loading = document.createElement("div");
-        loading.className = "player-search-empty";
-        loading.textContent = "戦績を読み込んでいます。";
+        const loading = makeLoadingStatus("選手の戦績を読み込んでいます。");
         playerRecords.appendChild(loading);
+        setBusy(playerRecords, true);
 
         const params = new URLSearchParams({
           name: item?.name || "",
@@ -1312,6 +1382,7 @@
           while (Date.now() < deadline) {
             const response = await fetchWithTimeout(`/api/players/records?${params.toString()}`, {}, 120000);
             const data = await readJsonResponse(response, "戦績の読み込みに失敗しました。");
+            if (requestId !== playerRecordsRequestId) return;
             if (response.status === 202 && data.code === "PLAYER_RECORD_INDEX_PENDING") {
               loading.textContent = `戦績インデックスを準備しています（残り候補 ${data.pendingEventCount} 大会）。`;
               await new Promise((resolve) => setTimeout(resolve, 15000));
@@ -1326,12 +1397,15 @@
           }
           throw new Error("戦績インデックスの準備に時間がかかっています。時間をおいて再検索してください。");
         } catch (error) {
+          if (requestId !== playerRecordsRequestId) return;
           playerRecords.innerHTML = "";
           const empty = document.createElement("div");
           empty.className = "player-search-empty";
           empty.textContent = error?.message || "戦績の読み込みに失敗しました。";
           playerRecords.appendChild(empty);
           throw error;
+        } finally {
+          if (requestId === playerRecordsRequestId) setBusy(playerRecords, false);
         }
       }
 
@@ -1412,6 +1486,7 @@
       }
 
       async function loadHeadToHead() {
+        if (headToHeadRunning) return;
         const playerA = selectedHeadToHeadPlayerA?.name || headToHeadPlayerA.value.trim();
         const playerB = selectedHeadToHeadPlayerB?.name || headToHeadPlayerB.value.trim();
         headToHeadSummary.innerHTML = "";
@@ -1424,55 +1499,67 @@
           return;
         }
 
-        const loading = document.createElement("div");
-        loading.className = "player-search-empty";
-        loading.textContent = "直接対戦を読み込んでいます。";
+        const requestId = ++headToHeadRequestId;
+        headToHeadRunning = true;
+        headToHeadRun.disabled = true;
+        const loading = makeLoadingStatus("直接対戦を読み込んでいます。");
         headToHeadResults.appendChild(loading);
+        setBusy(headToHeadResults, true);
 
-        await waitForHeadToHeadQueryWorkerReady();
-        const params = new URLSearchParams({
-          playerA,
-          playerB,
-        });
-        if (selectedHeadToHeadPlayerA?.translatedName && selectedHeadToHeadPlayerA.translatedName !== "未登録") {
-          params.set("translatedA", selectedHeadToHeadPlayerA.translatedName);
-        }
-        if (selectedHeadToHeadPlayerB?.translatedName && selectedHeadToHeadPlayerB.translatedName !== "未登録") {
-          params.set("translatedB", selectedHeadToHeadPlayerB.translatedName);
-        }
-        let lastError = null;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          try {
-            const data = await requestHeadToHeadData(params, (message) => {
-              loading.textContent = message;
-            });
-            renderHeadToHead(data);
-            return;
-          } catch (error) {
-            lastError = error;
-            const message = String(error?.message || "");
-            const transient = message.includes("APIではなくHTML") || message.includes("通信がタイムアウト");
-            if (attempt === 0 && transient) {
-              loading.textContent = "直接対戦の接続を再試行しています。";
-              await new Promise((resolve) => setTimeout(resolve, 3000));
-              continue;
-            }
-            break;
+        try {
+          const params = new URLSearchParams({ playerA, playerB });
+          if (selectedHeadToHeadPlayerA?.translatedName && selectedHeadToHeadPlayerA.translatedName !== "未登録") {
+            params.set("translatedA", selectedHeadToHeadPlayerA.translatedName);
           }
+          if (selectedHeadToHeadPlayerB?.translatedName && selectedHeadToHeadPlayerB.translatedName !== "未登録") {
+            params.set("translatedB", selectedHeadToHeadPlayerB.translatedName);
+          }
+          await waitForHeadToHeadQueryWorkerReady();
+          let lastError = null;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const data = await requestHeadToHeadData(params, (message) => {
+                if (requestId === headToHeadRequestId) loading.textContent = message;
+              });
+              if (requestId !== headToHeadRequestId) return;
+              renderHeadToHead(data);
+              return;
+            } catch (error) {
+              lastError = error;
+              const message = String(error?.message || "");
+              const transient = message.includes("APIではなくHTML") || message.includes("通信がタイムアウト");
+              if (attempt === 0 && transient) {
+                if (requestId === headToHeadRequestId) loading.textContent = "直接対戦の接続を再試行しています。";
+                await new Promise((resolve) => setTimeout(resolve, 3000));
+                continue;
+              }
+              break;
+            }
+          }
+          throw lastError || new Error("Head To Head の読み込みに失敗しました。");
+        } catch (error) {
+          headToHeadResults.innerHTML = "";
+          const empty = document.createElement("div");
+          empty.className = "player-search-empty";
+          empty.textContent = error?.message || "Head To Head の読み込みに失敗しました。";
+          headToHeadResults.appendChild(empty);
+          throw error;
+        } finally {
+          headToHeadRunning = false;
+          headToHeadRun.disabled = false;
+          if (requestId === headToHeadRequestId) setBusy(headToHeadResults, false);
         }
-        headToHeadResults.innerHTML = "";
-        const empty = document.createElement("div");
-        empty.className = "player-search-empty";
-        empty.textContent = lastError?.message || "Head To Head の読み込みに失敗しました。";
-        headToHeadResults.appendChild(empty);
-        throw lastError || new Error("Head To Head の読み込みに失敗しました。");
       }
 
       async function loadPlayerSearchResults() {
         const query = playerSearchInput.value.trim();
+        const requestId = ++playerSearchRequestId;
         if (!query) {
           playerSearchResults.innerHTML = "";
+          playerRecordsRequestId += 1;
           playerRecords.innerHTML = "";
+          setBusy(playerSearchResults, false);
+          setBusy(playerRecords, false);
           const empty = document.createElement("div");
           empty.className = "player-search-empty";
           empty.textContent = "選手名を入力すると候補が表示されます。";
@@ -1480,16 +1567,21 @@
           return;
         }
 
-        const requestId = ++playerSearchRequestId;
-        const response = await fetchWithTimeout(`/api/players/search?q=${encodeURIComponent(query)}`);
-        const data = await readJsonResponse(response, "選手名候補の読み込みに失敗しました。");
-        if (!response.ok) {
-          throw new Error(data.error || "選手名候補の読み込みに失敗しました。");
+        playerSearchResults.replaceChildren(makeLoadingStatus("選手候補を検索しています。"));
+        setBusy(playerSearchResults, true);
+        try {
+          const response = await fetchWithTimeout(`/api/players/search?q=${encodeURIComponent(query)}`);
+          const data = await readJsonResponse(response, "選手名候補の読み込みに失敗しました。");
+          if (!response.ok) throw new Error(data.error || "選手名候補の読み込みに失敗しました。");
+          if (requestId !== playerSearchRequestId) return;
+          renderPlayerSearchResults(data);
+        } catch (error) {
+          if (requestId !== playerSearchRequestId) return;
+          playerSearchResults.replaceChildren();
+          throw error;
+        } finally {
+          if (requestId === playerSearchRequestId) setBusy(playerSearchResults, false);
         }
-        if (requestId !== playerSearchRequestId) {
-          return;
-        }
-        renderPlayerSearchResults(data);
       }
 
       function setCategoryOptions(categories) {
@@ -2012,6 +2104,10 @@
       }
 
       async function runQuery() {
+        if (mainQueryRunning) return;
+        mainQueryRunning = true;
+        mainSubmitButton.disabled = true;
+        setBusy(output, true);
         const formData = new FormData(form);
         const query = buildQueryString(formData);
         setStatus("読み込み中...");
@@ -2046,6 +2142,11 @@
         } catch (error) {
           setStatus("失敗しました。");
           output.textContent = error.message;
+        } finally {
+          mainQueryRunning = false;
+          mainSubmitButton.disabled = false;
+          setBusy(output, false);
+          status.classList.remove("is-loading");
         }
       }
 
@@ -2118,6 +2219,9 @@
       });
 
       playerSearchInput.addEventListener("input", () => {
+        playerRecordsRequestId += 1;
+        playerRecords.innerHTML = "";
+        setBusy(playerRecords, false);
         loadPlayerSearchResults().catch(reportBackgroundError);
       });
 

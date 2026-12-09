@@ -23,6 +23,7 @@ function createElement() {
     children: [],
     textContent: "",
     className: "",
+    setAttribute() {},
     appendChild(child) { this.children.push(child); },
   };
   Object.defineProperty(element, "innerHTML", {
@@ -76,7 +77,10 @@ test("successful career search clears shared error and hides empty opponent org 
       { roundLabel: "R16", line: "PLAYER (A)　1-3　OTHER" },
     ] }] }),
   });
-  vm.runInContext(readInlineFunctions("function renderPlayerRecords", "async function loadPlayerRecords"), context);
+  vm.runInContext("let playerRecordsRequestId = 0;\n" + readInlineFunctions(
+    "function makeLoadingStatus", "function setBusy",
+    "function renderPlayerRecords", "async function loadPlayerRecords",
+  ), context);
 
   await context.loadPlayerRecords({ name: "GIONIS" });
 
