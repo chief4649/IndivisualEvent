@@ -6021,6 +6021,7 @@ function getTeamSinglesForDisplay(match) {
 
 function formatJapanese(matches, translations, rules, roundContext, options = {}) {
   const sortedMatches = sortIndividualMatches(matches, roundContext);
+  const contextMatches = options.roundContextMatches || sortedMatches;
   const blocks = [];
   let individualGroup = null;
   const roundContextsByCategory = new Map();
@@ -6029,7 +6030,7 @@ function formatJapanese(matches, translations, rules, roundContext, options = {}
     if (!roundContextsByCategory.has(categoryKey)) {
       roundContextsByCategory.set(
         categoryKey,
-        buildJaRoundContext(sortedMatches.filter((item) =>
+        buildJaRoundContext(contextMatches.filter((item) =>
           String(item?.categoryName || "").trim() === String(match?.categoryName || "").trim(),
         )),
       );

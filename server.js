@@ -28,6 +28,7 @@ const {
 const { isPlayerRecordDoublesMatch } = require("./player_record_display_filters");
 const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerifiedUnplayedTeamSlot } = require("./player_record_verified_sources");
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
+const { createMirrorSource } = require("./local_mirror");
 
 const {
   DEFAULT_CACHE_DIR,
@@ -56,6 +57,7 @@ const HOST = process.env.HOST || "0.0.0.0";
 const PORT = Number(process.env.PORT || 3000);
 const PUBLIC_DIR = path.join(__dirname, "public");
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+const localMirrorSource = createMirrorSource({ dataDir: DATA_DIR, bundledDir: __dirname });
 function normalizeEventStorageSource(source, eventId = "") {
   const sourceText = String(source || "").trim().toLowerCase();
   const idText = String(eventId || "").trim();
@@ -10590,6 +10592,39 @@ function handleAdminPost(request, response, pathname) {
   return false;
 }
 
+async function handleLocalMirrorRead(request, response, requestUrl) {
+  if (!ADMIN_TOKEN) {
+    sendJson(response, 503, { error: "Local mirror export requires an admin token on the server." });
+    return;
+  }
+  if (!requireAuthorization(request, response)) return;
+  try {
+    if (requestUrl.pathname === "/api/admin/local-sync-manifest") {
+      sendJson(response, 200, await localMirrorSource.manifest());
+      return;
+    }
+    const file = await localMirrorSource.openFile(
+      requestUrl.searchParams.get("path") || "",
+      requestUrl.searchParams.get("sha256") || "",
+    );
+    response.writeHead(200, {
+      "content-type": "application/json; charset=utf-8",
+      "content-length": file.size,
+      "cache-control": "no-store",
+      etag: `"${file.sha256}"`,
+    });
+    response.once("close", () => file.stream.destroy());
+    file.stream.once("error", () => response.destroy());
+    file.stream.pipe(response);
+  } catch (error) {
+    if (!response.headersSent) {
+      sendJson(response, error.statusCode || 500, { error: "Local mirror file is unavailable or changed. Refresh the manifest." });
+    } else {
+      response.destroy();
+    }
+  }
+}
+
 function startServer() {
   const server = http.createServer((request, response) => {
     const requestUrl = new URL(request.url || "/", `http://${request.headers.host || `${HOST}:${PORT}`}`);
@@ -10604,10 +10639,21 @@ function startServer() {
       return;
     }
 
+    const localMirrorRead = request.method === "GET" && ["/api/admin/local-sync-manifest", "/api/admin/local-sync-file"].includes(requestUrl.pathname);
+    if (localMirrorRead && ADMIN_TOKEN && isAuthorized(request)) {
+      handleLocalMirrorRead(request, response, requestUrl);
+      return;
+    }
+
     if (isRateLimited(request)) {
       sendJson(response, 429, {
         error: "Too many requests",
       });
+      return;
+    }
+
+    if (localMirrorRead) {
+      handleLocalMirrorRead(request, response, requestUrl);
       return;
     }
 

@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>【ローカル】卓レポ記録検索</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' fill='%230b6250'/%3E%3Ctext x='11' y='30' fill='white' font-size='30'%3EL%3C/text%3E%3C/svg%3E">
+  <style>
+    * { box-sizing: border-box; letter-spacing: 0; }
+    body { margin: 0; color: #202a28; background: #f5f7f6; font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Noto Sans JP", sans-serif; }
+    .environment { position: sticky; top: 0; z-index: 5; padding: 10px 24px; color: #172c24; background: #f5db7c; border-bottom: 2px solid #c6a93e; }
+    .environment strong { display: inline-block; margin-right: 12px; }
+    header { background: #0b6250; color: white; padding: 20px 24px; }
+    .inner, main { max-width: 1120px; margin: auto; }
+    .heading { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+    h1 { font-size: 23px; margin: 0; }
+    header a { color: #fff; font-size: 14px; }
+    .sync { color: #d7ece5; font-size: 13px; margin-top: 9px; overflow-wrap: anywhere; }
+    main { padding: 24px; }
+    fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+    .modes { display: flex; gap: 22px; border-bottom: 1px solid #bacbc5; padding-bottom: 16px; margin-bottom: 22px; flex-wrap: wrap; }
+    .modes label { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+    .fields { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
+    .field { display: grid; gap: 6px; align-content: start; }
+    label { font-size: 14px; }
+    input, select, button { font: inherit; }
+    input:not([type=radio]), select { width: 100%; min-width: 0; height: 43px; border: 1px solid #aabbb4; border-radius: 4px; padding: 8px 10px; background: #fff; color: #202a28; }
+    input:focus, select:focus, button:focus-visible { outline: 2px solid #0b7861; outline-offset: 2px; }
+    .filters { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 16px; margin-top: 16px; }
+    .actions { margin: 20px 0; display: flex; align-items: center; gap: 16px; }
+    button { cursor: pointer; border: 1px solid #0b6250; border-radius: 4px; padding: 8px 22px; color: #fff; background: #0b6250; min-height: 42px; }
+    button:disabled { opacity: .6; cursor: wait; }
+    .copy { background: white; color: #0b6250; padding: 6px; min-height: 34px; width: 36px; display: grid; place-items: center; }
+    .copy svg { width: 18px; height: 18px; }
+    .result-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid #bacbc5; padding-top: 18px; }
+    h2 { margin: 0; font-size: 17px; }
+    .result-meta { color: #586a63; font-size: 13px; }
+    pre { margin: 14px 0; padding: 16px 0; white-space: pre-wrap; overflow-wrap: anywhere; min-height: 210px; font: 15px/1.85 -apple-system, BlinkMacSystemFont, "Noto Sans JP", sans-serif; }
+    .warning { background: #fff1c8; border-left: 4px solid #a47b16; padding: 10px 14px; margin: 12px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+    .pending::before { content: ""; display: inline-block; width: 15px; height: 15px; border: 2px solid #0b6250; border-right-color: transparent; border-radius: 50%; margin-right: 8px; vertical-align: -3px; animation: spin .7s linear infinite; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .pending::before { animation: none; } }
+    [hidden] { display: none !important; }
+    @media (max-width: 640px) { main, header { padding: 18px 16px; } .environment { padding: 10px 16px; } .fields, .filters { grid-template-columns: minmax(0,1fr); } h1 { font-size: 20px; } .modes { gap: 14px; } }
+  </style>
+</head>
+<body>
+  <div class="environment"><div class="inner"><strong>LOCAL</strong>ローカル検索・本番ではありません</div></div>
+  <header>
+    <div class="inner">
+      <div class="heading"><h1>卓レポ ローカル記録検索</h1><a href="https://ttreport-individual.onrender.com/" target="_blank" rel="noopener noreferrer">本番サイトを開く ↗</a></div>
+      <div class="sync" id="sync-state" role="status">同期状態を確認中…</div>
+    </div>
+  </header>
+  <main>
+    <div id="sync-warning" class="warning" hidden></div>
+    <form id="local-form">
+      <fieldset class="modes" aria-label="検索モード">
+        <label><input type="radio" name="mode" value="records" checked>選手戦績</label>
+        <label><input type="radio" name="mode" value="h2h">Head To Head</label>
+        <label><input type="radio" name="mode" value="event">大会記録</label>
+      </fieldset>
+      <div class="fields">
+        <label class="field" id="player-field">選手名<input name="player" list="players" autocomplete="off"><datalist id="players"></datalist></label>
+        <label class="field" id="opponent-field" hidden>対戦相手<input name="opponent" list="opponents" autocomplete="off"><datalist id="opponents"></datalist></label>
+        <label class="field" id="event-field" hidden>大会名 / ID<input name="event" list="events" autocomplete="off"><datalist id="events"></datalist></label>
+        <label class="field" id="source-field" hidden>データソース<select name="source"><option value="wtt">WTT / ITTF</option><option value="zennihon">全日本</option></select></label>
+      </div>
+      <div class="filters">
+        <label class="field">開始日<input type="date" name="from"></label>
+        <label class="field">終了日<input type="date" name="to"></label>
+        <label class="field">種目<select name="discipline"><option value="">すべて</option><option value="singles">シングルス</option><option value="doubles">ダブルス</option><option value="teams">団体</option></select></label>
+        <label class="field">表示上限<select name="limit"><option value="500">500試合</option><option value="2000" selected>2,000試合</option><option value="5000">5,000試合</option></select></label>
+      </div>
+      <div class="actions"><button id="run" type="submit" disabled>検索</button><span id="query-state" role="status" aria-live="polite"></span></div>
+    </form>
+    <div id="warnings" class="warning" hidden></div>
+    <section aria-labelledby="result-heading">
+      <div class="result-head"><h2 id="result-heading">検索結果</h2><span class="result-meta" id="result-meta"></span><button class="copy" id="copy" type="button" aria-label="結果をコピー" title="コピー"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="1"/><path d="M16 8V3H3v13h5"/></svg></button></div>
+      <pre id="result"></pre>
+    </section>
+  </main>
+  <script>
+    const form = document.getElementById("local-form");
+    const run = document.getElementById("run");
+    const result = document.getElementById("result");
+    const message = document.getElementById("query-state");
+    const warning = document.getElementById("warnings");
+    let running = false;
+    const generations = new Map();
+    const fields = name => form.elements.namedItem(name);
+    async function read(url) {
+      const response = await fetch(url);
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.error || "ローカル検索に失敗しました。");
+      return data;
+    }
+    const dateTime = value => value ? new Date(value).toLocaleString("ja-JP", {timeZone: "Asia/Tokyo"}) + " JST" : "未同期";
+    async function loadStatus() {
+      try {
+        const data = await read("/api/local/status");
+        document.getElementById("sync-state").textContent = data.synced ? `本番データ最終同期: ${dateTime(data.syncedAt)} / ${Number(data.fileCount).toLocaleString()}ファイル` : "本番データ: 未同期";
+        const ageDays = data.syncedAt ? (Date.now() - Date.parse(data.syncedAt)) / 86400000 : Infinity;
+        const notice = document.getElementById("sync-warning");
+        const notices = [];
+        if (!data.synced) notices.push("本番データはまだ同期されていません。");
+        else if (ageDays >= 1) notices.push("最終同期から24時間以上経過しています。直近の追加・修正は未反映の可能性があります。");
+        if (data.index?.slimOnlyEvents) notices.push(`オリジナルJSON未保存: ${data.index.slimOnlyEvents}大会（記録出力の対象外）`);
+        notice.hidden = notices.length === 0;
+        notice.textContent = notices.join("\n");
+        run.disabled = !data.synced;
+      } catch (error) { document.getElementById("sync-state").textContent = error.message; }
+    }
+    function updateMode() {
+      const mode = fields("mode").value;
+      document.getElementById("player-field").hidden = mode === "event";
+      document.getElementById("opponent-field").hidden = mode !== "h2h";
+      document.getElementById("event-field").hidden = mode !== "event";
+      document.getElementById("source-field").hidden = mode !== "event";
+      fields("player").required = mode !== "event";
+      fields("opponent").required = mode === "h2h";
+      fields("event").required = mode === "event";
+      fields("discipline").disabled = mode === "h2h";
+      if (mode === "h2h") fields("discipline").value = "singles";
+    }
+    for (const mode of form.querySelectorAll("[name=mode]")) mode.addEventListener("change", updateMode);
+    async function suggestions(name, listId) {
+      const input = fields(name);
+      const id = (generations.get(name) || 0) + 1;
+      generations.set(name, id);
+      const list = document.getElementById(listId);
+      list.replaceChildren();
+      if (!input.value.trim()) return;
+      try {
+        const data = await read(`/api/local/${name === "event" ? "events" : "players"}?q=${encodeURIComponent(input.value.trim())}`);
+        if (generations.get(name) !== id) return;
+        for (const item of data.results || data.events || []) {
+          const option = document.createElement("option");
+          option.value = name === "event" ? String(item.event || item.id) : item.name;
+          option.label = name === "event" ? (item.eventName || item.title || option.value) : (item.translatedName || item.name);
+          list.appendChild(option);
+        }
+      } catch (error) { if (generations.get(name) === id) message.textContent = error.message; }
+    }
+    for (const [name, list] of [["player", "players"], ["opponent", "opponents"], ["event", "events"]]) {
+      fields(name).addEventListener("input", () => suggestions(name, list));
+    }
+    form.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (running) return;
+      running = true; run.disabled = true;
+      result.setAttribute("aria-busy", "true"); message.className = "pending"; message.textContent = "ローカルで検索中…";
+      warning.hidden = true; result.textContent = "";
+      document.getElementById("result-meta").textContent = "";
+      try {
+        const params = new URLSearchParams();
+        const mode = fields("mode").value;
+        for (const name of ["from", "to", "discipline", "limit"]) if (fields(name).value) params.set(name, fields(name).value);
+        if (mode === "event") { params.set("event", fields("event").value.trim()); params.set("source", fields("source").value); }
+        else { params.set("player", fields("player").value.trim()); if (mode === "h2h") params.set("opponent", fields("opponent").value.trim()); }
+        const data = await read(`/api/local/query?${params}`);
+        result.textContent = data.output || (data.meta?.ambiguous ? "選手を特定できません。候補から選択してください。" : data.meta?.slimOnlyEventIds?.length ? "この条件ではオリジナルJSONから出力できる記録がありません。" : "該当する記録はありません。");
+        const warnings = [...(data.warnings || [])];
+        if (data.meta?.truncated) warnings.push("表示上限のため、一部の試合は表示されていません。条件を絞り込んでください。");
+        if (data.meta?.candidates?.length) warnings.push(`選手候補: ${data.meta.candidates.map(item => typeof item === "string" ? item : item.name).join(" / ")}`);
+        warning.hidden = warnings.length === 0;
+        warning.textContent = warnings.map(item => typeof item === "string" ? item : JSON.stringify(item)).join("\n");
+        message.textContent = "検索完了";
+        document.getElementById("result-meta").textContent = `${data.totalMatches || 0}試合 / ${data.elapsedMs}ms / LOCAL`;
+      } catch (error) { message.textContent = error.message; }
+      finally { running = false; run.disabled = false; result.setAttribute("aria-busy", "false"); message.className = ""; }
+    });
+    document.getElementById("copy").addEventListener("click", async () => {
+      try { await navigator.clipboard.writeText(result.textContent); message.textContent = "コピーしました。"; }
+      catch { message.textContent = "コピーできませんでした。"; }
+    });
+    updateMode(); loadStatus();
+  </script>
+</body>
+</html>
