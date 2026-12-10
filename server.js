@@ -10607,6 +10607,7 @@ async function handleLocalMirrorRead(request, response, requestUrl) {
       requestUrl.searchParams.get("path") || "",
       requestUrl.searchParams.get("sha256") || "",
     );
+    if (response.destroyed) { file.stream.destroy(); return; }
     response.writeHead(200, {
       "content-type": "application/json; charset=utf-8",
       "content-length": file.size,

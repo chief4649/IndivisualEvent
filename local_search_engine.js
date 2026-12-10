@@ -104,6 +104,10 @@ function loadMetadata(root) {
 }
 
 function metadataFor(indexes, source, id, rawRows) {
+  if (source === "zennihon") {
+    const date = rawRows.map(archiveMatchDate).find(Boolean) || null;
+    return {name: indexes.eventNames.zennihon?.[id] || `全日本 ${id}`, url: null, startDate: date, endDate: date, dateExplicit: false, dateLabel: date || ""};
+  }
   const dates = Array.isArray(indexes.wttDates) ? indexes.wttDates : Object.values(indexes.wttDates);
   const meta = source === "ittf" ? (indexes.ittfIndex[id] || {}) : {};
   const indexed = { ...(indexes.searchIndex[id] || {}), ...(dates.find(item => String(item.event ?? item.eventId ?? item.id) === id) || {}) };
@@ -123,7 +127,8 @@ function metadataFor(indexes, source, id, rawRows) {
 function nameWords(name) {
   const text = String(name || "").normalize("NFKC").toLocaleLowerCase().replace(/[’']/g, "").trim();
   if (!text) return [];
-  return text.match(/[\p{L}\p{N}]+/gu) || [];
+  const compact = text.replace(/(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])\s+(?=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/gu, "");
+  return compact.match(/[\p{L}\p{N}]+/gu) || [];
 }
 
 function nameKey(name) {
@@ -190,7 +195,7 @@ function participantNames(match) {
   const names = [];
   const addCompetitor = competitor => {
     if (!competitor) return;
-    if (competitor.name) names.push(String(competitor.name));
+    if (competitor.name && (competitor.players || []).length <= 1) names.push(String(competitor.name));
     for (const player of competitor.players || []) if (player?.name) names.push(String(player.name));
   };
   for (const competitor of match.competitors || []) addCompetitor(competitor);
@@ -219,7 +224,7 @@ function buildSchema(db) {
       event_key TEXT PRIMARY KEY, source TEXT NOT NULL, event_id TEXT NOT NULL,
       event_name TEXT NOT NULL, event_url TEXT, start_date TEXT, end_date TEXT,
       date_label TEXT, date_explicit INTEGER NOT NULL, raw_available INTEGER NOT NULL, slim_available INTEGER NOT NULL,
-      raw_match_count INTEGER NOT NULL, slim_match_count INTEGER NOT NULL
+      raw_match_count INTEGER NOT NULL, slim_match_count INTEGER NOT NULL, missing_detail_count INTEGER NOT NULL, raw_file_present INTEGER NOT NULL
     );
     CREATE TABLE matches (
       match_id INTEGER PRIMARY KEY, event_key TEXT NOT NULL REFERENCES events(event_key),
@@ -252,7 +257,7 @@ async function buildLocalIndex(snapshotDir, manifest, { onProgress } = {}) {
   try {
     buildSchema(db);
     const indexes = loadMetadata(root);
-    const insertEvent = db.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const insertEvent = db.prepare(`INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const insertMatch = db.prepare(`INSERT INTO matches (event_key, position, match_type, discipline, category, round_label, round_key, match_date, json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     const insertParticipant = db.prepare(`INSERT INTO participants VALUES (?, ?, ?, ?, ?, ?)`);
     const events = snapshotEvents(root, manifest);
@@ -262,14 +267,17 @@ async function buildLocalIndex(snapshotDir, manifest, { onProgress } = {}) {
       const raw = entry.raw ? readJson(entry.raw) : null;
       if (entry.raw && !Array.isArray(raw) && !payloadRows(raw).length) throw new Error(`Unrecognized raw archive shape in ${entry.raw}`);
       const rawRows = raw ? payloadRows(raw) : [];
-      const normalized = entry.raw ? normalizeRows(entry.source, rawRows) : [];
-      if (entry.raw && normalized.length !== rawRows.length) throw new Error(`Unrecognized match row in ${entry.raw}; refusing to publish an incomplete index.`);
+      const emptyCards = rawRows.filter(item => item && Object.hasOwn(item, "match_card") && item.match_card === null);
+      const emptyCardSet = new Set(emptyCards);
+      const usableRows = rawRows.filter(item => !emptyCardSet.has(item));
+      const normalized = entry.raw ? normalizeRows(entry.source, usableRows) : [];
+      if (entry.raw && normalized.length !== usableRows.length) throw new Error(`Unrecognized match row in ${entry.raw}; refusing to publish an incomplete index.`);
       const slimPayload = entry.slim ? readJson(entry.slim) : null;
       if (entry.slim && !Array.isArray(slimPayload) && !payloadRows(slimPayload).length) throw new Error(`Unrecognized slim archive shape in ${entry.slim}`);
       const slim = slimPayload ? payloadRows(slimPayload) : [];
       const meta = metadataFor(indexes, entry.source, entry.id, rawRows);
       const eventKey = `${entry.source}:${entry.id}`;
-      insertEvent.run(eventKey, entry.source, entry.id, meta.name, meta.url, meta.startDate, meta.endDate, meta.dateLabel, meta.dateExplicit ? 1 : 0, entry.raw ? 1 : 0, entry.slim ? 1 : 0, entry.raw ? rawRows.length : 0, entry.slim ? slim.length : 0);
+      insertEvent.run(eventKey, entry.source, entry.id, meta.name, meta.url, meta.startDate, meta.endDate, meta.dateLabel, meta.dateExplicit ? 1 : 0, normalized.length ? 1 : 0, entry.slim ? 1 : 0, normalized.length, entry.slim ? slim.length : 0, emptyCards.length, entry.raw ? 1 : 0);
       if (entry.raw) {
         normalized.forEach((match, position) => {
           const matchDate = archiveMatchDate(match) || (meta.dateExplicit ? meta.startDate : null);
@@ -284,7 +292,7 @@ async function buildLocalIndex(snapshotDir, manifest, { onProgress } = {}) {
           }
           matchCount += 1;
         });
-        if (slim.length > rawRows.length) {
+        if (slim.length > normalized.length) {
           for (const row of slim) for (const name of participantNames(row)) {
             insertParticipant.run(eventKey, null, name, nameKey(name), nameWords(name).join(" ") || name.toLocaleLowerCase(), 0);
           }
@@ -319,18 +327,19 @@ function createLocalSearch(snapshotDir) {
   const translatedNames = new Map(Object.entries(translations.players || {}).map(([name, translated]) => [nameKey(name), translated]));
   const closedCheck = { closed: false };
   const status = () => {
-    const counts = db.prepare(`SELECT COUNT(*) AS events, SUM(raw_available) AS rawEvents, SUM(slim_available AND NOT raw_available) AS slimOnlyEvents FROM events`).get();
+    const counts = db.prepare(`SELECT COUNT(*) AS events, SUM(raw_available) AS rawEvents, SUM(raw_file_present) AS rawFiles, SUM(slim_available AND NOT raw_file_present) AS slimOnlyEvents, SUM(missing_detail_count > 0) AS missingDetailEvents FROM events`).get();
     const matches = db.prepare("SELECT COUNT(*) AS count FROM matches").get().count;
-    return { ready: true, events: counts.events, rawEvents: counts.rawEvents || 0, slimOnlyEvents: counts.slimOnlyEvents || 0, matches };
+    return { ready: true, events: counts.events, rawEvents: counts.rawEvents || 0, rawFiles: counts.rawFiles || 0, slimOnlyEvents: counts.slimOnlyEvents || 0, missingDetailEvents: counts.missingDetailEvents || 0, matches };
   };
   const close = () => { if (!closedCheck.closed) { db.close(); closedCheck.closed = true; } };
-  const searchPlayers = (query, limit = DEFAULT_LIMITS.players) => {
+  const searchPlayers = (query, limit = DEFAULT_LIMITS.players, source = "wtt") => {
     const q = String(query || "").trim();
     if (!q) return [];
     const folded = q.normalize("NFKC").toLocaleLowerCase();
     const exact = nameKey(q);
-    const rows = db.prepare(`SELECT name, name_key, COUNT(DISTINCT event_key) AS events FROM participants WHERE name_key = ? OR name_search LIKE ? OR name LIKE ? GROUP BY name_key, name ORDER BY CASE WHEN name_key = ? THEN 0 ELSE 1 END, events DESC, name LIMIT ?`)
-      .all(exact, `%${nameWords(q).join(" ")}%`, `%${folded}%`, exact, Math.max(1, Math.min(100, Number(limit) || DEFAULT_LIMITS.players)));
+    const sources = eventSourceFilter(source);
+    const rows = db.prepare(`SELECT p.name, p.name_key, COUNT(DISTINCT p.event_key) AS events FROM participants p JOIN events e USING(event_key) WHERE e.source IN (${sources.map(() => "?").join(",")}) AND (p.name_key = ? OR p.name_search LIKE ? OR p.name LIKE ?) GROUP BY p.name_key, p.name ORDER BY CASE WHEN p.name_key = ? THEN 0 ELSE 1 END, events DESC, p.name LIMIT ?`)
+      .all(...sources, exact, `%${nameWords(q).join(" ")}%`, `%${folded}%`, exact, Math.max(1, Math.min(100, Number(limit) || DEFAULT_LIMITS.players)));
     const grouped = new Map();
     for (const row of rows) {
       const value = grouped.get(row.name_key) || { name: row.name, names: [], events: 0 };
@@ -342,11 +351,31 @@ function createLocalSearch(snapshotDir) {
     for (const [name, japanese] of Object.entries(translations.players || {})) {
       if (String(japanese).normalize("NFKC").toLocaleLowerCase().includes(folded)) {
         const key = nameKey(name);
-        if (!grouped.has(key)) candidates.push({ name, names: [name], events: 0 });
+        if (!grouped.has(key) && db.prepare(`SELECT 1 FROM participants p JOIN events e USING(event_key) WHERE p.name_key = ? AND e.source IN (${sources.map(() => "?").join(",")}) LIMIT 1`).get(key, ...sources)) candidates.push({ name, names: [name], events: 0 });
       }
     }
     return candidates.slice(0, Math.max(1, Math.min(100, Number(limit) || DEFAULT_LIMITS.players))).map(item => ({...item, translatedName: translatedNames.get(nameKey(item.name)) || ""}));
   };
+  function resolvePlayer(query, source) {
+    const sources = eventSourceFilter(source);
+    const indexedNames = key => db.prepare(`SELECT DISTINCT p.name FROM participants p JOIN events e USING(event_key) WHERE p.name_key = ? AND e.source IN (${sources.map(() => "?").join(",")}) LIMIT 1`).all(key, ...sources);
+    const key = nameKey(query);
+    const direct = indexedNames(key);
+    if (direct.length) return {name: direct[0].name};
+    const translated = new Map();
+    for (const [name, label] of Object.entries(translations.players || {})) {
+      if (nameKey(label) !== key) continue;
+      for (const alias of getNameTranslationCandidates(name)) {
+        const aliasKey = nameKey(alias);
+        const found = indexedNames(aliasKey);
+        if (found.length) translated.set(aliasKey, found[0].name);
+      }
+    }
+    if (translated.size === 1) return {name: [...translated.values()][0]};
+    if (translated.size > 1) return {candidates: [...translated.values()]};
+    const candidates = searchPlayers(query, 100, source);
+    return candidates.length ? resolveCandidate(query, candidates, translations.players) : {name: query};
+  }
   const searchEvents = (query, limit = DEFAULT_LIMITS.events) => {
     const q = String(query || "").trim().toLocaleLowerCase();
     const rows = q
@@ -369,8 +398,7 @@ function createLocalSearch(snapshotDir) {
     let opponentKey = null;
     let ambiguity = null;
     if (opts.player) {
-      const candidates = searchPlayers(opts.player, 100);
-      const resolved = resolveCandidate(opts.player, candidates, translations.players);
+      const resolved = resolvePlayer(opts.player, opts.source);
       if (resolved.name) playerKeys = [resolved.name];
       else {
         ambiguity = resolved.candidates.slice(0, 20);
@@ -378,7 +406,7 @@ function createLocalSearch(snapshotDir) {
       }
     }
     if (opts.opponent) {
-      const resolved = resolveCandidate(opts.opponent, searchPlayers(opts.opponent, 100), translations.players);
+      const resolved = resolvePlayer(opts.opponent, opts.source);
       if (resolved.name) opponentKey = nameKey(resolved.name);
       else {
         ambiguity = resolved.candidates.slice(0, 20);
@@ -392,6 +420,8 @@ function createLocalSearch(snapshotDir) {
     if (opts.event) {
       const idRows = db.prepare("SELECT source, event_id AS event FROM events WHERE event_id = ?").all(String(opts.event));
       if (idRows.length) selectedEventKeys = idRows.map(row => `${row.source}:${row.event}`);
+      selectedEventKeys = selectedEventKeys?.filter(key => sources.includes(key.split(":")[0]));
+      if (!selectedEventKeys?.length) return {output: "", events: [], totalMatches: 0, warnings: ["指定の大会は同期済みデータにありません。数字IDとTTE付きIDは別大会です。"], meta: {eventMissing: true, coverageIncomplete: true, candidates: [], slimOnlyEventIds: [], missingDetailEventIds: []}};
     }
     const clauses = [];
     const params = [];
@@ -405,11 +435,11 @@ function createLocalSearch(snapshotDir) {
       params.push(`%${String(opts.event).toLowerCase()}%`, `%${String(opts.event).toLowerCase()}%`);
     }
     if (playerKeys) {
-      clauses.push("EXISTS (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.name_key = ?)");
+      clauses.push("m.match_id IN (SELECT match_id FROM participants WHERE name_key = ?)");
       params.push(nameKey(playerKeys[0]));
     }
     if (opts.opponent) {
-      clauses.push("EXISTS (SELECT 1 FROM participants p WHERE p.match_id = m.match_id AND p.name_key = ?)");
+      clauses.push("m.match_id IN (SELECT match_id FROM participants WHERE name_key = ?)");
       params.push(opponentKey);
     }
     if (opts.discipline) {
@@ -418,6 +448,11 @@ function createLocalSearch(snapshotDir) {
     }
     if (opts.category) { clauses.push("lower(m.category) LIKE ?"); params.push(`%${String(opts.category).toLowerCase()}%`); }
     const searchableDate = "CASE WHEN e.date_explicit = 1 THEN COALESCE(m.match_date, e.start_date) ELSE m.match_date END";
+    let undatedCandidates = 0;
+    if (opts.from || opts.to) {
+      undatedCandidates = db.prepare(`SELECT COUNT(*) AS count FROM matches m JOIN events e USING(event_key) WHERE ${clauses.join(" AND ")} AND ${searchableDate} IS NULL`).get(...params).count;
+      if (undatedCandidates) warnings.push(`日付を特定できない候補${undatedCandidates}件を期間指定から除外しました。大会IDでの検索では確認できます。`);
+    }
     if (opts.from) { clauses.push(`${searchableDate} >= ?`); params.push(opts.from); }
     if (opts.to) { clauses.push(`${searchableDate} <= ?`); params.push(opts.to); }
     if (opts.from || opts.to) clauses.push(`${searchableDate} IS NOT NULL`);
@@ -471,10 +506,14 @@ function createLocalSearch(snapshotDir) {
     if (opts.player) relevantGaps = relevantGaps.filter(gap => db.prepare("SELECT 1 FROM participants WHERE event_key = ? AND name_key = ? LIMIT 1").get(gap.event_key, nameKey(playerKeys[0])));
     const missingIds = [...new Set(relevantGaps.filter(gap => !gap.rawAvailable).map(item => item.event))];
     const incompleteEvents = relevantGaps.map(item => ({ event: item.event, source: item.source, rawMatches: item.rawMatches, slimMatches: item.slimMatches, missingMatches: item.slimMatches - item.rawMatches }));
-    if (missingIds.length) warnings.push(`原本データがないため結果を表示できない大会ID: ${missingIds.join(", ")}。Slimデータは検索候補の確認にのみ使用します。`);
+    if (missingIds.length) warnings.push(`原本が未保存または試合詳細がないため結果を表示できない大会ID: ${missingIds.join(", ")}。Slimデータは検索候補の確認にのみ使用します。`);
     if (incompleteEvents.some(item => item.rawMatches > 0)) warnings.push(`原本の収録件数がSlimより少ない大会があります: ${incompleteEvents.filter(item => item.rawMatches > 0).map(item => `${item.event} (原本${item.rawMatches}件 / Slim${item.slimMatches}件)`).join(", ")}。不足分のスコアは補完していません。`);
+    const allDetailGaps = db.prepare(`SELECT event_key, event_id AS event, missing_detail_count AS count FROM events WHERE missing_detail_count > 0 AND source IN (${sources.map(() => "?").join(",")})${scopeKeys.length ? ` AND event_key IN (${scopeKeys.map(() => "?").join(",")})` : ""}`).all(...sources, ...scopeKeys);
+    const detailGaps = opts.player ? allDetailGaps.filter(gap => db.prepare("SELECT 1 FROM participants WHERE event_key = ? AND name_key = ? LIMIT 1").get(gap.event_key, nameKey(playerKeys[0]))) : allDetailGaps;
+    if (detailGaps.length) warnings.push(`試合本体が未保存の記録を含む大会: ${detailGaps.map(item => `${item.event} (${item.count}件)`).join(", ")}。当該部分は出力されません。`);
+    if (opts.player && allDetailGaps.length > detailGaps.length) warnings.push(`保存データ全体で${allDetailGaps.length}大会に試合詳細の欠落があり、出場有無を確認できない大会も含まれます。`);
     const output = events.map(event => [event.eventName, event.dateLabel, event.output].filter(Boolean).join("\n")).join("\n\n");
-    return { output, events, totalMatches, warnings, meta: { truncated: totalMatches > selected.length, candidates: [], slimOnlyEventIds: missingIds, incompleteEvents } };
+    return { output, events, totalMatches, warnings, meta: { truncated: totalMatches > selected.length, coverageIncomplete: warnings.length > 0, undatedCandidates, candidates: [], slimOnlyEventIds: missingIds, missingDetailEventIds: detailGaps.map(item => item.event), incompleteEvents } };
   }
   return { status, searchPlayers, searchEvents, query, close };
 }

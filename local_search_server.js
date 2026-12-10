@@ -72,7 +72,7 @@ function createLocalServer({ rootDir = process.env.LOCAL_SEARCH_DIR || DEFAULT_L
       if (!search) { json(response, 409, {error: "本番データはまだ同期されていません。同期後に検索できます。"}); return; }
       const query = url.searchParams.get("q") || "";
       if (url.pathname === "/api/local/players") {
-        json(response, 200, { results: search.searchPlayers(query, 20) });
+        json(response, 200, { results: search.searchPlayers(query, 20, url.searchParams.get("source") || "wtt") });
       } else if (url.pathname === "/api/local/events") {
         json(response, 200, { events: search.searchEvents(query, 30) });
       } else if (url.pathname === "/api/local/query") {

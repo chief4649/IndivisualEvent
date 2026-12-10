@@ -141,6 +141,19 @@ test("career and H2H round labels use the complete event bracket", async t => {
   assert.match(search.query({player: "Round Player", opponent: "Round Opponent"}).output, /3回戦/);
 });
 
+test("Japanese national names cannot hide the dictionary player in WTT search", async t => {
+  const root = makeSnapshot();
+  t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(root, "zennihon-records", "2024.json"), JSON.stringify([normalized("樊 振東", "国内の相手")]));
+  fs.writeFileSync(path.join(root, "wtt-date-index.json"), JSON.stringify({"2024": {event: "2024", eventName: "Wrong WTT event", startDate: "2011-01-01"}}));
+  fs.writeFileSync(path.join(root, "event-names.json"), JSON.stringify({zennihon: {"2024": "2025年全日本"}}));
+  await buildLocalIndex(root);
+  const search = createLocalSearch(root); t.after(search.close);
+  assert.equal(search.query({player: "樊振東", source: "wtt"}).totalMatches, 1);
+  assert.equal(search.query({player: "樊振東", source: "zennihon"}).totalMatches, 1);
+  assert.equal(search.query({event: "2024", source: "zennihon"}).events[0].eventName, "2025年全日本");
+});
+
 test("WTT source includes ITTF namespace but excludes Zennihon and filters same-side doubles", async t => {
   const root = makeSnapshot();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -173,6 +186,16 @@ test("reports raw-versus-slim count gaps without adding slim matches", async t =
   assert.equal(result.totalMatches, 1);
   assert.deepEqual(result.meta.incompleteEvents, [{ event: "99", source: "wtt", rawMatches: 1, slimMatches: 2, missingMatches: 1 }]);
   assert.match(result.warnings.join(" "), /不足分のスコアは補完していません/);
+});
+
+test("official null match cards are reported as missing data, never invented or hidden", async t => {
+  const root = makeSnapshot(); t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  fs.writeFileSync(path.join(root, "wtt-records", "2345.json"), JSON.stringify([{eventId: "2345", documentCode: null, match_card: null}]));
+  await buildLocalIndex(root);
+  const search = createLocalSearch(root); t.after(search.close);
+  const result = search.query({event: "2345"});
+  assert.equal(result.totalMatches, 0); assert.match(result.warnings.join(" "), /2345 \(1件\)/);
+  assert.equal(search.status().missingDetailEvents, 1);
 });
 
 test("rejects invalid archives and unbounded empty queries", async t => {

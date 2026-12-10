@@ -122,6 +122,10 @@ async function syncLocalSnapshot({
   }
   let snapshotDir;
   try {
+    const downloadsDir = path.join(root, "downloads");
+    await fs.promises.mkdir(downloadsDir, {recursive: true, mode: 0o700});
+    const downloadsStat = await fs.promises.lstat(downloadsDir);
+    if (!downloadsStat.isDirectory() || downloadsStat.isSymbolicLink()) throw new Error("Unsafe local download cache directory");
     const previous = await readCurrent(root);
     const previousDir = previous ? path.resolve(root, previous.snapshotDir) : null;
     const currentManifest = previous?.manifest ? validateManifest(previous.manifest) : null;
@@ -173,8 +177,13 @@ async function syncLocalSnapshot({
         const destination = path.join(snapshotDir, ...entry.path.split("/"));
         await fs.promises.mkdir(path.dirname(destination), { recursive: true, mode: 0o700 });
         let reused = false;
+        const cachedFile = path.join(downloadsDir, `${entry.sha256}.json`);
+        if (await verifySnapshotFile(cachedFile, entry).catch(() => false)) {
+          await fs.promises.link(cachedFile, destination);
+          reused = true;
+        }
         const previousEntry = currentManifest?.entries.find((item) => item.path === entry.path && item.size === entry.size && item.sha256 === entry.sha256);
-        if (previousEntry && previousDir) {
+        if (!reused && previousEntry && previousDir) {
           const previousFile = path.join(previousDir, ...entry.path.split("/"));
           try {
             const stat = await fs.promises.lstat(previousFile);
@@ -237,6 +246,10 @@ async function syncLocalSnapshot({
             throw error;
           }
           downloadedFiles += 1;
+        }
+        if (!(await verifySnapshotFile(cachedFile, entry).catch(() => false))) {
+          await fs.promises.rm(cachedFile, {force: true});
+          await fs.promises.link(destination, cachedFile);
         }
         onProgress({ path: entry.path, index: index + 1, total: manifest.entries.length, reused, downloadedFiles, reusedFiles });
       }

@@ -28,7 +28,7 @@ function main(argv = process.argv.slice(2)) {
     if (command === "status") {
       console.log(JSON.stringify({ environment: "local", ...snapshot, index: search.status() }, null, 2));
     } else if (command === "players") {
-      console.log(JSON.stringify(search.searchPlayers(options.q || options.player || "", Number(options.limit) || 20), null, 2));
+      console.log(JSON.stringify(search.searchPlayers(options.q || options.player || "", Number(options.limit) || 20, options.source || "wtt"), null, 2));
     } else if (command === "events") {
       console.log(JSON.stringify(search.searchEvents(options.q || options.event || "", Number(options.limit) || 30), null, 2));
     } else {
@@ -38,7 +38,7 @@ function main(argv = process.argv.slice(2)) {
       for (const warning of result.warnings || []) console.error(`[注意] ${typeof warning === "string" ? warning : JSON.stringify(warning)}`);
       if (result.meta?.truncated) console.error("[注意] 表示上限のため、一部の試合は表示されていません。");
       if (result.meta?.candidates?.length) console.error(JSON.stringify(result.meta.candidates, null, 2));
-      console.log(result.output || (result.meta?.ambiguous ? "選手を特定できません。候補から選択してください。" : result.meta?.slimOnlyEventIds?.length ? "この条件ではオリジナルJSONから出力できる記録がありません。" : "該当する記録はありません。"));
+      console.log(result.output || (result.meta?.ambiguous ? "選手を特定できません。候補から選択してください。" : result.meta?.coverageIncomplete || result.meta?.slimOnlyEventIds?.length || result.meta?.missingDetailEventIds?.length ? "この条件ではオリジナルJSONから出力できる記録がありません。" : "該当する記録はありません。"));
     }
   } finally {
     search.close();

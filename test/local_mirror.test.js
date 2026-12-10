@@ -179,6 +179,19 @@ test("a manifest change during download retries before publishing", async (t) =>
   }, dataSet());
 });
 
+test("verified downloads survive an index-build failure and need no second transfer", async t => {
+  const root = tempDir(); t.after(() => fs.rmSync(root, {recursive: true, force: true}));
+  await withServer(async ({state, baseUrl}) => {
+    state.files = dataSet("wtt-records/99.json");
+    let downloads = 0;
+    const fetchImpl = (url, options) => {if (String(url).includes("/local-sync-file?")) downloads += 1; return fetch(url, options);};
+    await assert.rejects(syncLocalSnapshot({baseUrl, rootDir: root, token: "test-secret", fetchImpl, buildIndex: async () => {throw new Error("index failed");}}), /index failed/);
+    assert.ok(downloads > 0); downloads = 0;
+    const pointer = await syncLocalSnapshot({baseUrl, rootDir: root, token: "test-secret", fetchImpl, buildIndex: async () => {}});
+    assert.equal(downloads, 0); assert.equal(pointer.downloadedFiles, 0);
+  });
+});
+
 test("unexpected directory errors abort the manifest instead of omitting records", async t => {
   const root = tempDir(); t.after(() => fs.rmSync(root, {recursive: true, force: true}));
   fs.mkdirSync(path.join(root, "wtt-records"));

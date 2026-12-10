@@ -106,6 +106,7 @@
         if (!data.synced) notices.push("本番データはまだ同期されていません。");
         else if (ageDays >= 1) notices.push("最終同期から24時間以上経過しています。直近の追加・修正は未反映の可能性があります。");
         if (data.index?.slimOnlyEvents) notices.push(`オリジナルJSON未保存: ${data.index.slimOnlyEvents}大会（記録出力の対象外）`);
+        if (data.index?.missingDetailEvents) notices.push(`試合本体の未保存を検出: ${data.index.missingDetailEvents}大会（一部または全部の記録を出力できません）`);
         notice.hidden = notices.length === 0;
         notice.textContent = notices.join("\n");
         run.disabled = !data.synced;
@@ -159,7 +160,7 @@
         if (mode === "event") { params.set("event", fields("event").value.trim()); params.set("source", fields("source").value); }
         else { params.set("player", fields("player").value.trim()); if (mode === "h2h") params.set("opponent", fields("opponent").value.trim()); }
         const data = await read(`/api/local/query?${params}`);
-        result.textContent = data.output || (data.meta?.ambiguous ? "選手を特定できません。候補から選択してください。" : data.meta?.slimOnlyEventIds?.length ? "この条件ではオリジナルJSONから出力できる記録がありません。" : "該当する記録はありません。");
+        result.textContent = data.output || (data.meta?.ambiguous ? "選手を特定できません。候補から選択してください。" : data.meta?.coverageIncomplete || data.meta?.slimOnlyEventIds?.length || data.meta?.missingDetailEventIds?.length ? "この条件ではオリジナルJSONから出力できる記録がありません。" : "該当する記録はありません。");
         const warnings = [...(data.warnings || [])];
         if (data.meta?.truncated) warnings.push("表示上限のため、一部の試合は表示されていません。条件を絞り込んでください。");
         if (data.meta?.candidates?.length) warnings.push(`選手候補: ${data.meta.candidates.map(item => typeof item === "string" ? item : item.name).join(" / ")}`);
