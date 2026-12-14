@@ -6204,6 +6204,7 @@ function textLikelyContainsPlayer(text, textNeedles) {
 
 const playerRecordCandidateIndexState = {
   signature: null,
+  manifestToken: null,
   generatedAt: null,
   index: null,
   coverageFallbackEventIds: [],
@@ -6236,18 +6237,19 @@ function writeHeadToHeadIndexStatus(status) {
   }
 }
 
-function readPlayerRecordCandidateIndexFromDisk(signature, snapshot = getWttRecordFileSnapshot()) {
+async function readPlayerRecordCandidateIndexFromDisk(signature, snapshot = getWttRecordFileSnapshot()) {
   try {
-    const manifest = JSON.parse(fs.readFileSync(PLAYER_RECORD_CANDIDATE_INDEX_MANIFEST_PATH, "utf8"));
+    const manifest = JSON.parse(await fs.promises.readFile(PLAYER_RECORD_CANDIDATE_INDEX_MANIFEST_PATH, "utf8"));
     if (manifest?.version !== PLAYER_RECORD_CANDIDATE_INDEX_VERSION) {
       return null;
     }
-    const index = JSON.parse(fs.readFileSync(PLAYER_RECORD_CANDIDATE_INDEX_PATH, "utf8"));
+    const index = JSON.parse(await fs.promises.readFile(PLAYER_RECORD_CANDIDATE_INDEX_PATH, "utf8"));
     if (!index || typeof index !== "object" || Array.isArray(index)) {
       return null;
     }
+    if (manifest.indexSha256 && hashPlayerRecordCandidateIndex(index) !== manifest.indexSha256) return null;
     return {
-      signature: manifest.signature || signature,
+      signature,
       generatedAt: manifest.generatedAt || null,
       coverageFallbackEventIds: getCandidateIndexCoverageFallbackEventIds(
         manifest,
@@ -6473,6 +6475,7 @@ async function getPlayerRecordShardedEventIds(signature, textNeedles, snapshot =
 
 function setPlayerRecordCandidateIndexState(indexState) {
   playerRecordCandidateIndexState.signature = indexState.signature;
+  playerRecordCandidateIndexState.manifestToken = indexState.manifestToken || null;
   playerRecordCandidateIndexState.generatedAt = indexState.generatedAt;
   playerRecordCandidateIndexState.index = indexState.index;
   playerRecordCandidateIndexState.coverageFallbackEventIds = indexState.coverageFallbackEventIds || [];
@@ -6881,6 +6884,7 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
   let scannedMatches = 0;
   let duplicateIndexEntriesSkipped = 0;
   let playerKeyCount = 0;
+  let unscannedCandidateEvents = 0;
   const startedAt = Date.now();
 
   let filePosition = 0;
@@ -6975,7 +6979,8 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
     }
 
     const collectedMatchCount = [...eventsById.values()].reduce((sum, event) => sum + (event.matches?.length || 0), 0);
-    if (eventsById.size >= eventLimit || collectedMatchCount >= matchLimit) {
+    if (!orgFilter && (eventsById.size >= eventLimit || collectedMatchCount >= matchLimit)) {
+      unscannedCandidateEvents = files.length - filePosition;
       break;
     }
     if (filePosition % 10 === 0 || filePosition === files.length) {
@@ -7005,6 +7010,7 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
     missingIndexedEvents,
     missingIndexedFiles,
     candidateEventCount: Array.isArray(snapshot) ? snapshot.length : 0,
+    unscannedCandidateEvents,
     playerKeyCount,
   };
 
@@ -7203,16 +7209,19 @@ async function getPlayerRecordCandidateIndex(snapshot, signature) {
     return null;
   }
 
+  const manifestToken = getPathStatToken(PLAYER_RECORD_CANDIDATE_INDEX_MANIFEST_PATH);
   if (
     playerRecordCandidateIndexState.signature === signature &&
+    playerRecordCandidateIndexState.manifestToken === manifestToken &&
     playerRecordCandidateIndexState.index
   ) {
     return playerRecordCandidateIndexState;
   }
 
-  const diskIndex = readPlayerRecordCandidateIndexFromDisk(signature, snapshot);
+  playerRecordCandidateIndexState.index = null;
+  const diskIndex = await readPlayerRecordCandidateIndexFromDisk(signature, snapshot);
   if (diskIndex) {
-    setPlayerRecordCandidateIndexState(diskIndex);
+    setPlayerRecordCandidateIndexState({ ...diskIndex, manifestToken });
     return playerRecordCandidateIndexState;
   }
 
@@ -7259,7 +7268,6 @@ function getPlayerRecordIndexedEventIds(candidateIndex, textNeedles) {
 
   const eventIds = new Set();
   const index = candidateIndex.index;
-  const keys = Object.keys(index);
 
   textNeedles.forEach((needle) => {
     const phrase = String(needle?.phrase || "").trim();
@@ -7272,7 +7280,7 @@ function getPlayerRecordIndexedEventIds(candidateIndex, textNeedles) {
     return eventIds;
   }
 
-  for (const key of keys) {
+  for (const key of Object.keys(index)) {
     if (textNeedles.some((needle) => playerRecordNameMatchesNeedle(key, needle?.phrase || ""))) {
       index[key].forEach((eventId) => eventIds.add(eventId));
     }
@@ -7282,40 +7290,33 @@ function getPlayerRecordIndexedEventIds(candidateIndex, textNeedles) {
 }
 
 async function getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature) {
-  const shardedCandidate = await getPlayerRecordShardedEventIds(signature, textNeedles, snapshot);
-  if (shardedCandidate?.eventIds?.size > 0) {
+  // The complete map is verified by the same manifest as the shards. One
+  // bounded read avoids opening every shard merely to verify its shared hash.
+  const candidateIndex = await getPlayerRecordCandidateIndex(snapshot, signature);
+  if (candidateIndex) {
+    const eventIds = getPlayerRecordIndexedEventIds(candidateIndex, textNeedles);
+    const coverageFallbackEventIds = candidateIndex.coverageFallbackEventIds || [];
+    const completeEventIds = new Set([...(eventIds || []), ...coverageFallbackEventIds.map(String)]);
     return {
-      snapshot: snapshot.filter((file) => shardedCandidate.eventIds.has(String(file.eventId))),
-      generatedAt: shardedCandidate.generatedAt,
-      playerKeyCount: shardedCandidate.playerKeyCount,
-      source: shardedCandidate.coverageFallbackEventCount > 0
-        ? "candidate-shards+stale-source-fallback"
-        : "candidate-shards",
+      snapshot: snapshot.filter((file) => completeEventIds.has(String(file.eventId))),
+      generatedAt: candidateIndex.generatedAt,
+      source: coverageFallbackEventIds.length > 0
+        ? "candidate-events+stale-source-fallback"
+        : "candidate-events",
     };
   }
 
-  // Keep the monolithic index as a compatibility fallback for absent keys or
-  // deployments that have not yet shipped candidate shards.
-  const candidateIndex = await getPlayerRecordCandidateIndex(snapshot, signature);
-  const eventIds = getPlayerRecordIndexedEventIds(candidateIndex, textNeedles);
-  const coverageFallbackEventIds = candidateIndex?.coverageFallbackEventIds || [];
-  if (!eventIds && coverageFallbackEventIds.length === 0) {
-    return candidateIndex || shardedCandidate
-      ? {
-          snapshot: [],
-          generatedAt: candidateIndex?.generatedAt || shardedCandidate?.generatedAt,
-          source: candidateIndex ? "candidate-events" : "candidate-shards",
-        }
-      : null;
-  }
-  const completeEventIds = new Set([...(eventIds || []), ...coverageFallbackEventIds.map(String)]);
-  return {
-    snapshot: snapshot.filter((file) => completeEventIds.has(String(file.eventId))),
-    generatedAt: candidateIndex.generatedAt,
-    source: coverageFallbackEventIds.length > 0
-      ? "candidate-events+stale-source-fallback"
-      : "candidate-events",
-  };
+  const shardedCandidate = await getPlayerRecordShardedEventIds(signature, textNeedles, snapshot);
+  return shardedCandidate
+    ? {
+        snapshot: snapshot.filter((file) => shardedCandidate.eventIds.has(String(file.eventId))),
+        generatedAt: shardedCandidate.generatedAt,
+        playerKeyCount: shardedCandidate.playerKeyCount,
+        source: shardedCandidate.coverageFallbackEventCount > 0
+          ? "candidate-shards+stale-source-fallback"
+          : "candidate-shards",
+      }
+    : null;
 }
 
 async function getPlayerRecordGrepCandidatePaths(snapshot, textNeedles) {
@@ -8299,7 +8300,7 @@ function getHeadToHeadEffectiveEventIndex(manifest, manifestPath = HEAD_TO_HEAD_
   return { eventIds, eventSignatures, generatedAt };
 }
 
-function readHeadToHeadPersistentIndexFromDisk(signature) {
+async function readHeadToHeadPersistentIndexFromDisk(signature) {
   const candidates = [
     [HEAD_TO_HEAD_INDEX_MANIFEST_PATH, HEAD_TO_HEAD_PLAYER_INDEX_PATH, PLAYER_RECORD_MATCH_SHARDS_DIR, HEAD_TO_HEAD_PAIR_SHARDS_DIR],
     [BUNDLED_HEAD_TO_HEAD_INDEX_MANIFEST_PATH, BUNDLED_HEAD_TO_HEAD_PLAYER_INDEX_PATH, BUNDLED_PLAYER_RECORD_MATCH_SHARDS_DIR, BUNDLED_HEAD_TO_HEAD_PAIR_SHARDS_DIR],
@@ -8308,11 +8309,11 @@ function readHeadToHeadPersistentIndexFromDisk(signature) {
 
   for (const [manifestPath, playerIndexPath, playerRecordMatchShardsDir, pairShardsDir] of candidates) {
     try {
-      const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+      const manifest = JSON.parse(await fs.promises.readFile(manifestPath, "utf8"));
       if (manifest?.version !== HEAD_TO_HEAD_INDEX_VERSION) {
         continue;
       }
-      const playerIndex = JSON.parse(fs.readFileSync(playerIndexPath, "utf8"));
+      const playerIndex = JSON.parse(await fs.promises.readFile(playerIndexPath, "utf8"));
       if (!playerIndex?.players || typeof playerIndex.players !== "object" || Array.isArray(playerIndex.players)) {
         continue;
       }
@@ -8357,7 +8358,7 @@ function readHeadToHeadPersistentIndexFromDisk(signature) {
           pairShardCache: new Map(),
         },
       };
-      applyHeadToHeadDeltaOverlay(indexState);
+      await applyHeadToHeadDeltaOverlay(indexState);
       if (manifest.signature === signature) {
         return indexState;
       }
@@ -8377,10 +8378,10 @@ function mergeHeadToHeadIdMap(target, source) {
   });
 }
 
-function applyHeadToHeadDeltaOverlay(indexState) {
+async function applyHeadToHeadDeltaOverlay(indexState) {
   let manifest;
   try {
-    manifest = JSON.parse(fs.readFileSync(HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH, "utf8"));
+    manifest = JSON.parse(await fs.promises.readFile(HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH, "utf8"));
   } catch {
     return indexState;
   }
@@ -8392,25 +8393,46 @@ function applyHeadToHeadDeltaOverlay(indexState) {
   const playerRecordShardEventDirs = [];
   const loadedSignatures = {};
   const pairEvents = [];
-  overlayEventIds.forEach((eventId) => {
+  const hasPairs = manifest.pairRecordIndex === true &&
+    manifest.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION;
+  const isDirectory = async (dir) => {
     try {
-      const delta = JSON.parse(fs.readFileSync(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`), "utf8"));
+      return (await fs.promises.stat(dir)).isDirectory();
+    } catch {
+      return false;
+    }
+  };
+  const readEvent = async (eventId) => {
+    try {
+      const delta = JSON.parse(await fs.promises.readFile(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`), "utf8"));
       const signature = manifest.eventSignatures?.[eventId];
       if (delta.version !== HEAD_TO_HEAD_DELTA_INDEX_VERSION || String(delta.eventId) !== eventId ||
-          (signature && delta.signature !== signature)) return;
+          (signature && delta.signature !== signature)) return null;
+      const pairDir = hasPairs && delta.pairRecordIndex === true &&
+        delta.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
+        delta.pairs && typeof delta.pairs === "object" && !Array.isArray(delta.pairs) &&
+        await isDirectory(path.join(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR, eventId));
+      return { eventId, delta, signature: signature || delta.signature, pairDir };
+    } catch {
+      return null;
+    }
+  };
+  const batchSize = 8;
+  for (let start = 0; start < overlayEventIds.length; start += batchSize) {
+    const batch = await Promise.all(overlayEventIds.slice(start, start + batchSize).map(readEvent));
+    for (const entry of batch) {
+      if (!entry) continue;
+      const { eventId, delta, signature, pairDir } = entry;
       mergeHeadToHeadIdMap(indexState.index.players, delta.players);
       mergeHeadToHeadIdMap(indexState.index.pairs, delta.pairs);
       Object.assign(indexState.index.recordAliases, delta.recordAliases || {});
-      loadedSignatures[eventId] = signature || delta.signature;
-      if (delta.pairRecordIndex === true && delta.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
-          delta.pairs && typeof delta.pairs === "object" && !Array.isArray(delta.pairs)) pairEvents.push(eventId);
-      if (delta.playerRecordMatchShardDir && fs.existsSync(delta.playerRecordMatchShardDir)) {
+      loadedSignatures[eventId] = signature;
+      if (pairDir) pairEvents.push(eventId);
+      if (delta.playerRecordMatchShardDir) {
         playerRecordShardEventDirs.push({ eventId, dir: delta.playerRecordMatchShardDir });
       }
-    } catch {
-      // Ignore a partially written overlay file.
     }
-  });
+  }
   const eventIds = new Set((indexState.eventIds || []).map(String));
   Object.keys(loadedSignatures).forEach((eventId) => eventIds.add(eventId));
   indexState.eventIds = [...eventIds];
@@ -8422,15 +8444,9 @@ function applyHeadToHeadDeltaOverlay(indexState) {
     indexState.index.playerRecordMatchShardEventDirs = playerRecordShardEventDirs;
     indexState.index.playerRecordMatchShardDeltaEventIds = playerRecordShardEventDirs.map(({ eventId }) => eventId);
   }
-  if (
-    manifest.pairRecordIndex === true &&
-    manifest.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
-    fs.existsSync(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR)
-  ) {
+  if (pairEvents.length > 0) {
     indexState.index.pairDeltaShardsDir = HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR;
-    indexState.index.pairDeltaEventIds = pairEvents.filter((eventId) =>
-      fs.existsSync(path.join(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR, eventId)),
-    );
+    indexState.index.pairDeltaEventIds = pairEvents;
   }
   indexState.stale = true;
   return indexState;
@@ -8446,7 +8462,7 @@ function setHeadToHeadPersistentIndexState(indexState) {
   headToHeadPersistentIndexState.index = indexState.index;
 }
 
-function getHeadToHeadPersistentIndex(signature, diskRevision = getHeadToHeadIndexRevision()) {
+async function getHeadToHeadPersistentIndex(signature, diskRevision = getHeadToHeadIndexRevision()) {
   if (
     headToHeadPersistentIndexState.currentSignature === signature &&
     headToHeadPersistentIndexState.diskRevision === diskRevision &&
@@ -8457,7 +8473,7 @@ function getHeadToHeadPersistentIndex(signature, diskRevision = getHeadToHeadInd
 
   // Release the old, large graph before loading a new revision in the worker.
   headToHeadPersistentIndexState.index = null;
-  const diskIndex = readHeadToHeadPersistentIndexFromDisk(signature);
+  const diskIndex = await readHeadToHeadPersistentIndexFromDisk(signature);
   if (diskIndex) {
     setHeadToHeadPersistentIndexState(diskIndex);
     headToHeadPersistentIndexState.diskRevision = diskRevision;
@@ -9887,7 +9903,9 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
 
   const playerATextNeedles = buildPlayerRecordTextNeedles(...playerANeedles);
   const playerBTextNeedles = buildPlayerRecordTextNeedles(...playerBNeedles);
-  const persistentIndex = getHeadToHeadPersistentIndex(persistentIndexSignature, diskRevision);
+  const indexLoadStartedAt = Date.now();
+  const persistentIndex = await getHeadToHeadPersistentIndex(persistentIndexSignature, diskRevision);
+  const indexLoadMs = Date.now() - indexLoadStartedAt;
   if (persistentIndex) {
     let indexed = await collectHeadToHeadMatchesFromPersistentIndex(persistentIndex, playerANeedles, playerBNeedles, snapshot);
     if (indexed) {
@@ -9965,6 +9983,7 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
         playerBEventCount: indexed.playerBKeyCount,
         deltaEvents: deltaEventCount,
         liveEvents: liveEventCount,
+        indexLoadMs,
         ...indexed,
         cacheHit: false,
       };
@@ -10102,6 +10121,7 @@ function startHeadToHeadQueryJob(
         totalMatches: job.searchResult.totalMatches,
         candidateIndexSource: searchResult.candidateIndexSource,
         parsedEvents: searchResult.parsedEvents,
+        indexLoadMs: searchResult.cacheHit ? 0 : searchResult.indexLoadMs,
       }));
       persistHeadToHeadQueryJob({
         id: job.id,
@@ -10347,7 +10367,7 @@ async function handlePlayerRecordsApi(requestUrl, response) {
     let returnedMatches = 0;
     const limitedEvents = [];
     const truncation = getPlayerRecordTruncation(events, eventLimit, matchLimit);
-    let truncatedByEventLimit = truncation.truncatedByEventLimit;
+    let truncatedByEventLimit = truncation.truncatedByEventLimit || searchResult.unscannedCandidateEvents > 0;
     let truncatedByMatchLimit = truncation.truncatedByMatchLimit;
     for (const event of events) {
       if (limitedEvents.length >= eventLimit || returnedMatches >= matchLimit) {
@@ -10778,8 +10798,9 @@ function startServer() {
       const warmupStartedAt = Date.now();
       const snapshot = getWttRecordFileSnapshot();
       const signature = getHeadToHeadPersistentIndexSignature(snapshot);
-      const warmed = getHeadToHeadPersistentIndex(signature);
-      console.log(`[index-warmup] player record index ${warmed ? "ready" : "unavailable"} in ${Date.now() - warmupStartedAt}ms`);
+      getHeadToHeadPersistentIndex(signature).then((warmed) => {
+        console.log(`[index-warmup] player record index ${warmed ? "ready" : "unavailable"} in ${Date.now() - warmupStartedAt}ms`);
+      }).catch((error) => console.warn("[index-warmup] skipped:", error?.message || error));
     } catch (error) {
       console.warn(`[index-warmup] skipped: ${error?.message || error}`);
     }
@@ -11135,7 +11156,7 @@ async function runHeadToHeadQueryWorkerCli() {
       const warmupStartedAt = Date.now();
       const snapshot = getWttRecordFileSnapshot();
       const signature = getHeadToHeadPersistentIndexSignature(snapshot);
-      const warmed = getHeadToHeadPersistentIndex(signature);
+      const warmed = await getHeadToHeadPersistentIndex(signature);
       console.error(`[h2h-query-worker] index ${warmed ? "ready" : "unavailable"} in ${Date.now() - warmupStartedAt}ms`);
     } catch (error) {
       console.error(`[h2h-query-worker] warmup skipped: ${error?.message || error}`);

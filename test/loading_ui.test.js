@@ -7,14 +7,17 @@ const vm = require("node:vm");
 
 function element() {
   const attributes = new Map();
+  const listeners = new Map();
   const node = {
     children: [], value: "", disabled: false, textContent: "", className: "",
     appendChild(child) { this.children.push(child); return child; },
+    prepend(child) { this.children.unshift(child); },
     replaceChildren(...children) { this.children = children; },
     setAttribute(key, value) { attributes.set(key, String(value)); },
     getAttribute(key) { return attributes.get(key) ?? null; },
     removeAttribute(key) { attributes.delete(key); },
-    addEventListener() {},
+    addEventListener(event, callback) { listeners.set(event, callback); },
+    click() { return listeners.get("click")?.(); },
     querySelectorAll() { return []; },
   };
   node.classList = {
@@ -173,4 +176,32 @@ test("new career search cancels the previous request and renders only the new re
   await first;
   assert.match(get("player-records").children[0].children[0].textContent, /New Result/);
   assert.notEqual(get("player-records").getAttribute("aria-busy"), "true");
+});
+
+test("career search shows recent events first and keeps them visible while fetching all", async () => {
+  const {get, context, run} = setup();
+  const full = deferred();
+  const limits = [];
+  context.fetchWithTimeout = async (url) => {
+    const limit = new URL(url, "http://test").searchParams.get("eventLimit");
+    limits.push(limit);
+    if (limit === "200") await full.promise;
+    return {ok: true, status: 200, limit};
+  };
+  context.readJsonResponse = async ({limit}) => ({
+    meta: {truncated: limit === "20"},
+    events: [{eventName: "Recent"}, ...(limit === "200" ? [{eventName: "Older"}] : [])],
+  });
+  await run('loadPlayerRecords({name: "Player"})');
+  const panel = get("player-records");
+  const button = panel.children[0].children[1];
+  assert.equal(button.textContent, "全件を表示");
+  const expanded = button.click();
+  assert.equal(button.disabled, true);
+  assert.match(panel.children.at(-1).children[0].textContent, /Recent/);
+  full.resolve();
+  await expanded;
+  assert.deepEqual(limits, ["20", "200"]);
+  assert.deepEqual(panel.children.map(event => event.children[0].textContent), ["▼Recent", "▼Older"]);
+  assert.notEqual(panel.getAttribute("aria-busy"), "true");
 });

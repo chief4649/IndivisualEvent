@@ -67,6 +67,20 @@ test("bounded candidate hash matches the persisted canonical hash", () => {
     crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex"));
 });
 
+test("valid complete career index avoids opening all candidate shards and retains stale events", async () => {
+  const context = loadHelpers(["getPlayerRecordIndexedCandidateSnapshot"], {
+    getPlayerRecordCandidateIndex: async () => ({
+      generatedAt: "current", coverageFallbackEventIds: ["changed"],
+    }),
+    getPlayerRecordIndexedEventIds: () => new Set(["candidate"]),
+    getPlayerRecordShardedEventIds: () => assert.fail("the verified complete index is sufficient"),
+  });
+  const files = ["candidate", "changed", "not this player"].map(eventId => ({eventId}));
+  const result = await context.getPlayerRecordIndexedCandidateSnapshot(files, [{phrase: "a player"}], "signature");
+  assert.deepEqual(result.snapshot.map(file => file.eventId), ["candidate", "changed"]);
+  assert.equal(result.source, "candidate-events+stale-source-fallback");
+});
+
 test("fast country lookup preserves the existing player and country-specific dictionary labels", () => {
   const context = loadHelpers([
     "normalizePlayerTranslationKey", "getPlayerOrgOverrideOrgCandidates",
@@ -118,7 +132,7 @@ test("H2H admission reuses an in-flight search and rejects a second distinct wor
   assert.equal(context.checkHeadToHeadQueryCapacity(), undefined);
 });
 
-test("publishing a delta reloads the H2H index even when archived files did not change", () => {
+test("publishing a delta reloads the H2H index even when archived files did not change", async () => {
   const state = {currentSignature: null, index: null, diskRevision: null};
   let reads = 0;
   const context = loadHelpers(["getHeadToHeadPersistentIndex"], {
@@ -129,7 +143,7 @@ test("publishing a delta reloads the H2H index even when archived files did not 
     },
     setHeadToHeadPersistentIndexState: (next) => Object.assign(state, next),
   });
-  assert.equal(context.getHeadToHeadPersistentIndex("same", "v1").index.read, 1);
-  assert.equal(context.getHeadToHeadPersistentIndex("same", "v1").index.read, 1);
-  assert.equal(context.getHeadToHeadPersistentIndex("same", "v2").index.read, 2);
+  assert.equal((await context.getHeadToHeadPersistentIndex("same", "v1")).index.read, 1);
+  assert.equal((await context.getHeadToHeadPersistentIndex("same", "v1")).index.read, 1);
+  assert.equal((await context.getHeadToHeadPersistentIndex("same", "v2")).index.read, 2);
 });
