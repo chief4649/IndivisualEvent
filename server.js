@@ -4926,8 +4926,9 @@ function getHeadToHeadQueryWorker() {
   }
 
   const child = spawn(process.execPath, [
-    // Leave headroom for the web process and external buffers on 512 MiB hosts.
-    "--max-old-space-size=128",
+    // Keep both processes bounded while leaving room for the cold JSON parse.
+    "--max-old-space-size=160",
+    "--max-semi-space-size=4",
     "-r",
     "./runtime_legacy_ittf_patch.js",
     "server.js",
@@ -5003,7 +5004,9 @@ function getHeadToHeadQueryWorker() {
   child.on("close", (code, signal) => {
     if (headToHeadQueryWorker === worker) {
       console.error("[h2h-query-worker] exited", { code, signal, stderr: worker.stderr.trim() });
-      resetHeadToHeadQueryWorker(worker, new Error("直接対戦の処理を中断しました。時間をおいて再検索してください。"));
+      const error = new Error("直接対戦の処理を中断しました。時間をおいて再検索してください。");
+      if (/heap out of memory|Reached heap limit/i.test(worker.stderr)) error.code = "H2H_HEAP_LIMIT";
+      resetHeadToHeadQueryWorker(worker, error);
     }
   });
   return worker;
@@ -5017,7 +5020,7 @@ function checkHeadToHeadQueryCapacity() {
   }
 }
 
-function spawnHeadToHeadQueryProcess(query, timeoutMs = HEAD_TO_HEAD_QUERY_TIMEOUT_MS) {
+function spawnHeadToHeadQueryProcess(query, timeoutMs, { skipPersistentIndex = false } = {}) {
   checkHeadToHeadQueryCapacity();
   const worker = getHeadToHeadQueryWorker();
   const requestId = `${Date.now()}-${++headToHeadQueryRequestId}`;
@@ -5026,13 +5029,25 @@ function spawnHeadToHeadQueryProcess(query, timeoutMs = HEAD_TO_HEAD_QUERY_TIMEO
       resetHeadToHeadQueryWorker(worker, new Error("H2H query timed out. Please retry shortly."));
     }, timeoutMs);
     worker.pending.set(requestId, { resolve, reject, timer });
-    worker.child.stdin.write(JSON.stringify({ requestId, ...query }) + "\n", (error) => {
+    worker.child.stdin.write(JSON.stringify({ requestId, ...query, skipPersistentIndex }) + "\n", (error) => {
       if (!error) {
         return;
       }
       resetHeadToHeadQueryWorker(worker, error);
     });
   });
+}
+
+async function runHeadToHeadWorkerQuery(query, timeoutMs = HEAD_TO_HEAD_QUERY_TIMEOUT_MS) {
+  const startedAt = Date.now();
+  try {
+    return await spawnHeadToHeadQueryProcess(query, timeoutMs);
+  } catch (error) {
+    const remaining = timeoutMs - (Date.now() - startedAt);
+    if (error.code !== "H2H_HEAP_LIMIT" || remaining <= 0) throw error;
+    console.warn("[head-to-head] retrying without the full persistent index");
+    return spawnHeadToHeadQueryProcess(query, remaining, { skipPersistentIndex: true });
+  }
 }
 
 function getRuntimeWttRecordFile(eventId) {
@@ -7404,7 +7419,8 @@ async function getHeadToHeadGrepCandidateSnapshot(snapshot, playerATextNeedles, 
 }
 
 async function getHeadToHeadIndexedCandidateSnapshot(snapshot, playerATextNeedles, playerBTextNeedles, signature) {
-  const candidateIndex = await getPlayerRecordCandidateIndex(snapshot, signature);
+  if (process.env.PLAYER_RECORD_CANDIDATE_INDEX_DISABLED === "1") return null;
+  const candidateIndex = await readPlayerRecordCandidateIndexFromDisk(signature, snapshot);
   const playerAEventIds = getPlayerRecordIndexedEventIds(candidateIndex, playerATextNeedles);
   const playerBEventIds = getPlayerRecordIndexedEventIds(candidateIndex, playerBTextNeedles);
   if (!playerAEventIds || !playerBEventIds) {
@@ -7417,6 +7433,7 @@ async function getHeadToHeadIndexedCandidateSnapshot(snapshot, playerATextNeedle
       bothEventIds.add(eventId);
     }
   });
+  for (const eventId of candidateIndex.coverageFallbackEventIds || []) bothEventIds.add(String(eventId));
 
   return {
     snapshot: snapshot.filter((file) => bothEventIds.has(file.eventId)),
@@ -8339,7 +8356,7 @@ async function readHeadToHeadPersistentIndexFromDisk(signature) {
       if (manifest?.version !== HEAD_TO_HEAD_INDEX_VERSION) {
         continue;
       }
-      const playerIndex = JSON.parse(await fs.promises.readFile(playerIndexPath, "utf8"));
+      const playerIndex = JSON.parse(fs.readFileSync(playerIndexPath, "utf8"));
       if (!playerIndex?.players || typeof playerIndex.players !== "object" || Array.isArray(playerIndex.players)) {
         continue;
       }
@@ -8427,7 +8444,7 @@ async function applyHeadToHeadDeltaOverlay(indexState) {
   const hasPairs = manifest.pairRecordIndex === true &&
     manifest.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION;
   // Overlap a few disk reads, but do not hold several decoded index graphs
-  // alongside the large base index in the worker's 128 MiB heap.
+  // alongside the large base index in the worker's bounded heap.
   const batchSize = 3;
   const readEvent = (eventId) => fs.promises.readFile(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`)).catch(() => null);
   const mergeEvent = (eventId, bytes) => {
@@ -9901,7 +9918,7 @@ function mergeHeadToHeadCollectedResults(primary, extra) {
   };
 }
 
-async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, playerBName, playerBTranslatedName, playerANeedles, playerBNeedles) {
+async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, playerBName, playerBTranslatedName, playerANeedles, playerBNeedles, { skipPersistentIndex = false } = {}) {
   const diskRevision = getHeadToHeadIndexRevision();
   if (headToHeadQuerySnapshotRevision !== diskRevision) {
     clearWttRecordSnapshotCache();
@@ -9913,6 +9930,7 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
   const cacheKey = [
     persistentIndexSignature,
     diskRevision,
+    skipPersistentIndex,
     playerAName,
     playerATranslatedName,
     playerBName,
@@ -9929,7 +9947,7 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
   const playerATextNeedles = buildPlayerRecordTextNeedles(...playerANeedles);
   const playerBTextNeedles = buildPlayerRecordTextNeedles(...playerBNeedles);
   const indexLoadStartedAt = Date.now();
-  const persistentIndex = await getHeadToHeadPersistentIndex(persistentIndexSignature, diskRevision);
+  const persistentIndex = skipPersistentIndex ? null : await getHeadToHeadPersistentIndex(persistentIndexSignature, diskRevision);
   const indexLoadMs = Date.now() - indexLoadStartedAt;
   if (persistentIndex) {
     let indexed = await collectHeadToHeadMatchesFromPersistentIndex(persistentIndex, playerANeedles, playerBNeedles, snapshot);
@@ -10035,6 +10053,7 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
   }
 
   if (!candidateSnapshot) {
+    if (skipPersistentIndex) throw new Error("直接対戦の候補大会を確認できません。時間をおいて再検索してください。");
     candidateSnapshot = snapshot;
     candidateIndexSource = "all";
   }
@@ -10135,7 +10154,7 @@ function startHeadToHeadQueryJob(
     createdAt: new Date(job.createdAt).toISOString(),
     query,
   });
-  spawnHeadToHeadQueryProcess(query, timeoutMs)
+  runHeadToHeadWorkerQuery(query, timeoutMs)
     .then((searchResult) => {
       job.status = "complete";
       job.searchResult = limitHeadToHeadSearchResult(searchResult, 200, 2000);
@@ -10324,7 +10343,7 @@ async function handleHeadToHeadApi(requestUrl, response) {
     // The persistent H2H index is intentionally loaded in a child process.
     // Parsing the index and a pair shard is synchronous and can otherwise
     // block Render's health checks on the small production instance.
-    const searchResult = await spawnHeadToHeadQueryProcess(query);
+    const searchResult = await runHeadToHeadWorkerQuery(query);
     if (!response.destroyed) sendJson(response, 200, buildHeadToHeadApiPayload(query, searchResult, eventLimit, matchLimit));
   } catch (error) {
     if (response.destroyed) return;
@@ -11132,6 +11151,7 @@ async function executeHeadToHeadQuery({
   playerATranslatedName,
   playerBName,
   playerBTranslatedName,
+  skipPersistentIndex = false,
 }) {
   const translations = readTranslations(TRANSLATIONS_PATH);
   const playerANeedles = buildPlayerRecordNeedles(playerAName, playerATranslatedName, translations);
@@ -11162,6 +11182,7 @@ async function executeHeadToHeadQuery({
       playerBTranslatedName,
       playerANeedles,
       playerBNeedles,
+      { skipPersistentIndex },
     );
 }
 
@@ -11211,6 +11232,7 @@ async function runHeadToHeadQueryWorkerCli() {
         playerATranslatedName: String(query.translatedA || ""),
         playerBName: String(query.playerB || ""),
         playerBTranslatedName: String(query.translatedB || ""),
+        skipPersistentIndex: query.skipPersistentIndex === true,
       });
       process.stdout.write(`${HEAD_TO_HEAD_QUERY_RESULT_PREFIX}${JSON.stringify({
         requestId: String(query.requestId || ""),

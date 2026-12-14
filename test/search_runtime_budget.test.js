@@ -113,7 +113,7 @@ test("H2H admission reuses an in-flight search and rejects a second distinct wor
     pruneHeadToHeadQueryJobs() {}, persistHeadToHeadQueryJob() {},
     limitHeadToHeadSearchResult: (result) => result,
     HEAD_TO_HEAD_ASYNC_QUERY_TIMEOUT_MS: 10000,
-    spawnHeadToHeadQueryProcess() {
+    runHeadToHeadWorkerQuery() {
       launched += 1;
       worker.pending.set(launched, true);
       return new Promise((resolve) => {
@@ -130,6 +130,25 @@ test("H2H admission reuses an in-flight search and rejects a second distinct wor
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(job.status, "complete");
   assert.equal(context.checkHeadToHeadQueryCapacity(), undefined);
+});
+
+test("H2H retries a heap-limited worker once without loading the full index", async () => {
+  const attempts = [];
+  const context = loadHelpers(["runHeadToHeadWorkerQuery"], {
+    console: {warn() {}},
+    spawnHeadToHeadQueryProcess: async (query, timeout, options) => {
+      attempts.push({timeout, options, query});
+      if (attempts.length === 1) throw Object.assign(new Error("heap limit"), {code: "H2H_HEAP_LIMIT"});
+      return {events: ["expected direct match"]};
+    },
+  });
+  const query = {playerA: "A", playerB: "B"};
+  const result = await context.runHeadToHeadWorkerQuery(query, 1000);
+  assert.deepEqual(result.events, ["expected direct match"]);
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[1].query, query);
+  assert.equal(attempts[1].options.skipPersistentIndex, true);
+  assert.ok(attempts[1].timeout <= 1000);
 });
 
 test("publishing a delta reloads the H2H index even when archived files did not change", async () => {

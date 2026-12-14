@@ -13,7 +13,8 @@ test("production main and H2H heaps have separate bounded budgets", () => {
   assert.ok(cmd.includes("--max-old-space-size=160"));
   const source = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
   const worker = source.slice(source.indexOf("function getHeadToHeadQueryWorker()"), source.indexOf("function getHeadToHeadQueryWorker()") + 650);
-  assert.match(worker, /spawn\(process\.execPath, \[[\s\S]*?"--max-old-space-size=128"/);
+  assert.match(worker, /spawn\(process\.execPath, \[[\s\S]*?"--max-old-space-size=160"/);
+  assert.match(worker, /"--max-semi-space-size=4"/);
   const expression = source.match(/const HEAD_TO_HEAD_QUERY_WORKER_WARMUP = ([\s\S]*?);/)[1];
   const evaluate = (limit, setting) => vm.runInNewContext(expression, {
     process: { env: { HEAD_TO_HEAD_QUERY_WORKER_WARMUP: setting, RENDER_GIT_COMMIT: "commit" } },
@@ -23,9 +24,7 @@ test("production main and H2H heaps have separate bounded budgets", () => {
   assert.equal(evaluate(256, "0"), false);
   assert.equal(evaluate(256, undefined), false);
   assert.equal(evaluate(256, "1"), true);
-  for (const budget of [128, 160]) {
-    const heapLimit = Number(execFileSync(process.execPath, [`--max-old-space-size=${budget}`, "-e",
-      "process.stdout.write(String(require('v8').getHeapStatistics().heap_size_limit))"], { encoding: "utf8" }));
-    assert.ok(heapLimit <= (budget + 64) * 1024 * 1024);
-  }
+  const heapLimit = Number(execFileSync(process.execPath, ["--max-old-space-size=160", "--max-semi-space-size=4", "-e",
+    "process.stdout.write(String(require('v8').getHeapStatistics().heap_size_limit))"], { encoding: "utf8" }));
+  assert.ok(heapLimit <= 192 * 1024 * 1024);
 });
