@@ -29,6 +29,7 @@ const { isPlayerRecordDoublesMatch } = require("./player_record_display_filters"
 const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerifiedUnplayedTeamSlot } = require("./player_record_verified_sources");
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
 const { createMirrorSource } = require("./local_mirror");
+const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
 
 const {
   DEFAULT_CACHE_DIR,
@@ -3984,6 +3985,9 @@ function getCanonicalPlayerSearchNameKey(name) {
 }
 
 function getPlayerSearchIdentityKey(name, translatedName = "") {
+  if (getPlayerIdentityAliases(name).length > 1) {
+    return `identity:${getPlayerIdentityKey(name)}`;
+  }
   const canonicalName = getCanonicalPlayerSearchNameKey(name);
   if (!canonicalName) {
     return "";
@@ -4184,7 +4188,7 @@ function addPlayerSearchArchiveCandidate(resultByPlayerKey, query, name, transla
   }
   const tokens = normalizePlayerSearchText(query).split(/\s+/).filter(Boolean);
   const translatedName = getPlayerSearchTranslatedName(name, translations);
-  const haystack = normalizePlayerSearchText(`${name} ${translatedName}`);
+  const haystack = normalizePlayerSearchText(`${getPlayerIdentityAliases(name).join(" ")} ${translatedName}`);
   if (!tokens.every((token) => haystack.includes(token))) {
     return;
   }
@@ -4369,7 +4373,7 @@ async function handlePlayerSearchApi(requestUrl, response) {
 
     if (tokens.length > 0) {
       Object.entries(players).forEach(([name, translatedName]) => {
-        const haystack = normalizePlayerSearchText(`${name} ${translatedName}`);
+        const haystack = normalizePlayerSearchText(`${getPlayerIdentityAliases(name).join(" ")} ${translatedName}`);
         if (tokens.every((token) => haystack.includes(token))) {
           addPlayerSearchResultCandidate(resultByPlayerKey, query, {
             name,
@@ -4387,7 +4391,7 @@ async function handlePlayerSearchApi(requestUrl, response) {
         if (!name || !translated) {
           return;
         }
-        const haystack = normalizePlayerSearchText(`${name} ${translated} ${orgCode}`);
+        const haystack = normalizePlayerSearchText(`${getPlayerIdentityAliases(name).join(" ")} ${translated} ${orgCode}`);
         if (!tokens.every((token) => haystack.includes(token))) {
           return;
         }
@@ -5429,14 +5433,15 @@ function buildPlayerRecordNeedles(name, translatedName, translations) {
 }
 
 function buildPlayerNameSearchValues(value) {
-  const normalized = normalizePlayerSearchText(value);
-  if (!normalized) {
-    return [];
-  }
-  const values = [normalized];
-  const tokens = normalized.split(/\s+/).filter(Boolean);
-  if (tokens.length > 1 && tokens.every((token) => /^[a-z]+$/i.test(token))) {
-    values.push([...tokens].reverse().join(" "));
+  const values = [];
+  for (const alias of getPlayerIdentityAliases(value)) {
+    const normalized = normalizePlayerSearchText(alias);
+    if (!normalized) continue;
+    values.push(normalized);
+    const tokens = normalized.split(/\s+/).filter(Boolean);
+    if (tokens.length > 1 && tokens.every((token) => /^[a-z]+$/i.test(token))) {
+      values.push([...tokens].reverse().join(" "));
+    }
   }
   return Array.from(new Set(values));
 }

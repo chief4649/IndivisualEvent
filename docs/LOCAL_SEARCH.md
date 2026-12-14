@@ -61,3 +61,5 @@ npm run search:local -- --event 2025 --source zennihon
 - API保存データに `match_card: null` のような試合本体のない行がある場合は、得点を作らず、不足件数と大会IDを警告します。知らない形式や破損JSONを無視して同期成功にすることはありません。
 - 大会記録は初戦から決勝、選手戦績・H2Hは決勝側からの順を維持します。
 - 自動同期の定期ジョブは作成しません。更新が必要なときに差分同期を実行します。
+
+同一人物と確認済みの別名は `player_identity_aliases.js` で明示管理します。`MOREGARDH Truls` / `MOREGARD Truls` と `FALCK Mattias` / `KARLSSON Mattias` は戦績・H2Hをまとめて検索しますが、試合の出力名は原本・既存辞書の当時の表記を維持します。他の改姓や似た名前を自動で統合することはありません。

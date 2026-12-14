@@ -38,6 +38,7 @@ COPY player_record_display_filters.js ./
 COPY player_record_verified_sources.js ./
 COPY head_to_head_query_job_store.js ./
 COPY local_mirror.js ./
+COPY player_identity_aliases.js ./
 COPY server.js ./
 COPY patch_version_info.js ./
 COPY translations.ja.json ./

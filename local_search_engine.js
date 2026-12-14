@@ -13,6 +13,7 @@ const {
   readTranslations,
 } = require("./extract_individual_matches");
 const { resolveKnockoutOutcomes } = require("./record_knockout_outcome");
+const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
 
 const SOURCES = ["wtt", "ittf", "zennihon"];
 const SOURCE_DIRS = {
@@ -136,6 +137,22 @@ function nameKey(name) {
   return words.length ? words.sort().join(" ") : String(name || "").normalize("NFKC").trim();
 }
 
+function identityNameKeys(name) {
+  return [...new Set(getPlayerIdentityAliases(name).map(nameKey).filter(Boolean))];
+}
+
+function playerIdentityKey(name) {
+  return getPlayerIdentityKey(nameKey(name));
+}
+
+function samePlayer(left, right) {
+  return playerIdentityKey(left) === playerIdentityKey(right);
+}
+
+function placeholders(values) {
+  return values.map(() => "?").join(",");
+}
+
 function eventSourceFilter(source) {
   if (!source) return ["wtt", "ittf"];
   const value = String(source).toLowerCase();
@@ -157,12 +174,12 @@ function roundRank(roundKey) {
 }
 
 function resolveCandidate(query, candidates, playerTranslations) {
-  const exact = nameKey(query);
-  const direct = candidates.filter(item => item.names.some(name => nameKey(name) === exact));
+  const exact = playerIdentityKey(query);
+  const direct = candidates.filter(item => item.names.some(name => playerIdentityKey(name) === exact));
   if (direct.length === 1) return { name: direct[0].name };
-  const aliases = Object.entries(playerTranslations || {}).filter(([, translated]) => nameKey(translated) === exact)
-    .flatMap(([name]) => getNameTranslationCandidates(name).map(nameKey));
-  const translated = candidates.filter(item => item.names.some(name => aliases.includes(nameKey(name))));
+  const aliases = Object.entries(playerTranslations || {}).filter(([, translated]) => playerIdentityKey(translated) === exact)
+    .flatMap(([name]) => getNameTranslationCandidates(name).map(playerIdentityKey));
+  const translated = candidates.filter(item => item.names.some(name => aliases.includes(playerIdentityKey(name))));
   if (translated.length === 1) return { name: translated[0].name };
   if (candidates.length === 1) return { name: candidates[0].name };
   return { candidates: (translated.length ? translated : candidates).map(item => item.name) };
@@ -172,8 +189,8 @@ function sameOpposingSingles(match, leftKey, rightKey) {
   if (match.matchType !== "individual" || match.discipline !== "singles" || (match.competitors || []).length !== 2) return false;
   if ((match.competitors || []).some(competitor => (competitor.players || []).length > 1 || /\b(doubles?|mixed)\b/i.test(String(competitor.type || "")))) return false;
   if (/\bdoubles?\b/i.test(`${match.documentCode || ""} ${match.subEventType || ""}`)) return false;
-  const sides = match.competitors.map(competitor => participantNames({ competitors: [competitor] }).map(nameKey));
-  return (sides[0].includes(leftKey) && sides[1].includes(rightKey)) || (sides[1].includes(leftKey) && sides[0].includes(rightKey));
+  const sides = match.competitors.map(competitor => participantNames({ competitors: [competitor] }));
+  return (sides[0].some(name => samePlayer(name, leftKey)) && sides[1].some(name => samePlayer(name, rightKey))) || (sides[1].some(name => samePlayer(name, leftKey)) && sides[0].some(name => samePlayer(name, rightKey)));
 }
 
 function individualTeamMatches(team, playerKey, opponentKey = null) {
@@ -185,7 +202,7 @@ function individualTeamMatches(team, playerKey, opponentKey = null) {
     const match = { ...team, ...single, matchType: "individual", discipline: doubles ? "doubles" : "singles", teams: [], singles: [],
       categoryName: single.categoryName || team.categoryName, roundLabel: single.roundLabel || team.roundLabel,
       roundKey: single.roundKey || team.roundKey, startDateLocal: single.startDateLocal || team.startDateLocal };
-    if (!participantNames(match).some(name => nameKey(name) === playerKey)) return [];
+    if (!participantNames(match).some(name => samePlayer(name, playerKey))) return [];
     if (opponentKey && !sameOpposingSingles(match, playerKey, opponentKey)) return [];
     return [match];
   });
@@ -336,39 +353,44 @@ function createLocalSearch(snapshotDir) {
     const q = String(query || "").trim();
     if (!q) return [];
     const folded = q.normalize("NFKC").toLocaleLowerCase();
-    const exact = nameKey(q);
+    const exactKeys = identityNameKeys(q);
     const sources = eventSourceFilter(source);
-    const rows = db.prepare(`SELECT p.name, p.name_key, COUNT(DISTINCT p.event_key) AS events FROM participants p JOIN events e USING(event_key) WHERE e.source IN (${sources.map(() => "?").join(",")}) AND (p.name_key = ? OR p.name_search LIKE ? OR p.name LIKE ?) GROUP BY p.name_key, p.name ORDER BY CASE WHEN p.name_key = ? THEN 0 ELSE 1 END, events DESC, p.name LIMIT ?`)
-      .all(...sources, exact, `%${nameWords(q).join(" ")}%`, `%${folded}%`, exact, Math.max(1, Math.min(100, Number(limit) || DEFAULT_LIMITS.players)));
+    const exactClause = `p.name_key IN (${placeholders(exactKeys)})`;
+    const rows = db.prepare(`SELECT p.name, p.name_key, COUNT(DISTINCT p.event_key) AS events FROM participants p JOIN events e USING(event_key) WHERE e.source IN (${sources.map(() => "?").join(",")}) AND (${exactClause} OR p.name_search LIKE ? OR p.name LIKE ?) GROUP BY p.name_key, p.name ORDER BY CASE WHEN ${exactClause} THEN 0 ELSE 1 END, events DESC, p.name LIMIT ?`)
+      .all(...sources, ...exactKeys, `%${nameWords(q).join(" ")}%`, `%${folded}%`, ...exactKeys, Math.max(1, Math.min(100, Number(limit) || DEFAULT_LIMITS.players)));
     const grouped = new Map();
     for (const row of rows) {
-      const value = grouped.get(row.name_key) || { name: row.name, names: [], events: 0 };
+      const identity = playerIdentityKey(row.name);
+      const value = grouped.get(identity) || { name: row.name, names: [], events: 0 };
       if (!value.names.includes(row.name)) value.names.push(row.name);
       value.events = Math.max(value.events, row.events);
-      grouped.set(row.name_key, value);
+      grouped.set(identity, value);
     }
     const candidates = [...grouped.values()];
     for (const [name, japanese] of Object.entries(translations.players || {})) {
       if (String(japanese).normalize("NFKC").toLocaleLowerCase().includes(folded)) {
-        const key = nameKey(name);
-        if (!grouped.has(key) && db.prepare(`SELECT 1 FROM participants p JOIN events e USING(event_key) WHERE p.name_key = ? AND e.source IN (${sources.map(() => "?").join(",")}) LIMIT 1`).get(key, ...sources)) candidates.push({ name, names: [name], events: 0 });
+        const identity = playerIdentityKey(name);
+        const keys = identityNameKeys(name);
+        if (!grouped.has(identity) && db.prepare(`SELECT 1 FROM participants p JOIN events e USING(event_key) WHERE p.name_key IN (${placeholders(keys)}) AND e.source IN (${sources.map(() => "?").join(",")}) LIMIT 1`).get(...keys, ...sources)) {
+          grouped.set(identity, { name, names: [name], events: 0 });
+          candidates.push(grouped.get(identity));
+        }
       }
     }
     return candidates.slice(0, Math.max(1, Math.min(100, Number(limit) || DEFAULT_LIMITS.players))).map(item => ({...item, translatedName: translatedNames.get(nameKey(item.name)) || ""}));
   };
   function resolvePlayer(query, source) {
     const sources = eventSourceFilter(source);
-    const indexedNames = key => db.prepare(`SELECT DISTINCT p.name FROM participants p JOIN events e USING(event_key) WHERE p.name_key = ? AND e.source IN (${sources.map(() => "?").join(",")}) LIMIT 1`).all(key, ...sources);
+    const indexedNames = keys => db.prepare(`SELECT DISTINCT p.name FROM participants p JOIN events e USING(event_key) WHERE p.name_key IN (${placeholders(keys)}) AND e.source IN (${sources.map(() => "?").join(",")}) ORDER BY p.name`).all(...keys, ...sources);
     const key = nameKey(query);
-    const direct = indexedNames(key);
-    if (direct.length) return {name: direct[0].name};
+    const direct = indexedNames(identityNameKeys(query));
+    if (direct.length) return {name: direct.find(item => nameKey(item.name) === key)?.name || direct[0].name};
     const translated = new Map();
     for (const [name, label] of Object.entries(translations.players || {})) {
       if (nameKey(label) !== key) continue;
       for (const alias of getNameTranslationCandidates(name)) {
-        const aliasKey = nameKey(alias);
-        const found = indexedNames(aliasKey);
-        if (found.length) translated.set(aliasKey, found[0].name);
+        const found = indexedNames(identityNameKeys(alias));
+        if (found.length) for (const item of found) translated.set(playerIdentityKey(item.name), item.name);
       }
     }
     if (translated.size === 1) return {name: [...translated.values()][0]};
@@ -407,7 +429,7 @@ function createLocalSearch(snapshotDir) {
     }
     if (opts.opponent) {
       const resolved = resolvePlayer(opts.opponent, opts.source);
-      if (resolved.name) opponentKey = nameKey(resolved.name);
+      if (resolved.name) opponentKey = resolved.name;
       else {
         ambiguity = resolved.candidates.slice(0, 20);
         warnings.push(`Ambiguous opponent query "${opts.opponent}"; choose one exact candidate from meta.candidates.`);
@@ -435,12 +457,14 @@ function createLocalSearch(snapshotDir) {
       params.push(`%${String(opts.event).toLowerCase()}%`, `%${String(opts.event).toLowerCase()}%`);
     }
     if (playerKeys) {
-      clauses.push("m.match_id IN (SELECT match_id FROM participants WHERE name_key = ?)");
-      params.push(nameKey(playerKeys[0]));
+      const keys = identityNameKeys(playerKeys[0]);
+      clauses.push(`m.match_id IN (SELECT match_id FROM participants WHERE name_key IN (${placeholders(keys)}))`);
+      params.push(...keys);
     }
     if (opts.opponent) {
-      clauses.push("m.match_id IN (SELECT match_id FROM participants WHERE name_key = ?)");
-      params.push(opponentKey);
+      const keys = identityNameKeys(opponentKey);
+      clauses.push(`m.match_id IN (SELECT match_id FROM participants WHERE name_key IN (${placeholders(keys)}))`);
+      params.push(...keys);
     }
     if (opts.discipline) {
       clauses.push(opts.player && opts.discipline !== "teams" ? "(lower(m.discipline) = ? OR m.match_type = 'team')" : "lower(m.discipline) = ?");
@@ -462,7 +486,7 @@ function createLocalSearch(snapshotDir) {
       : "m.event_key, m.position";
     let selected = db.prepare(`SELECT m.match_id, m.event_key, m.json, m.match_date, m.discipline, m.category, e.source, e.event_id, e.event_name, e.event_url, e.date_label, e.start_date, e.end_date, e.raw_available FROM matches m JOIN events e USING(event_key) ${where} ORDER BY ${sort}`).all(...params);
     if (opts.player) {
-      const leftKey = nameKey(playerKeys[0]);
+      const leftKey = playerKeys[0];
       selected = selected.flatMap(row => {
         const match = JSON.parse(row.json);
         if (match.matchType === "team" && opts.discipline !== "teams") {
@@ -503,13 +527,20 @@ function createLocalSearch(snapshotDir) {
     const scopeKeys = selectedEventKeys || [];
     const gapRows = db.prepare(`SELECT event_key, event_id AS event, source, raw_available AS rawAvailable, raw_match_count AS rawMatches, slim_match_count AS slimMatches FROM events WHERE source IN (${sources.map(() => "?").join(",")}) AND slim_available = 1 AND slim_match_count > raw_match_count${scopeKeys.length ? ` AND event_key IN (${scopeKeys.map(() => "?").join(",")})` : ""}`).all(...sources, ...scopeKeys);
     let relevantGaps = gapRows;
-    if (opts.player) relevantGaps = relevantGaps.filter(gap => db.prepare("SELECT 1 FROM participants WHERE event_key = ? AND name_key = ? LIMIT 1").get(gap.event_key, nameKey(playerKeys[0])));
+    if (opts.player) {
+      const keys = identityNameKeys(playerKeys[0]);
+      relevantGaps = relevantGaps.filter(gap => db.prepare(`SELECT 1 FROM participants WHERE event_key = ? AND name_key IN (${placeholders(keys)}) LIMIT 1`).get(gap.event_key, ...keys));
+    }
     const missingIds = [...new Set(relevantGaps.filter(gap => !gap.rawAvailable).map(item => item.event))];
     const incompleteEvents = relevantGaps.map(item => ({ event: item.event, source: item.source, rawMatches: item.rawMatches, slimMatches: item.slimMatches, missingMatches: item.slimMatches - item.rawMatches }));
     if (missingIds.length) warnings.push(`原本が未保存または試合詳細がないため結果を表示できない大会ID: ${missingIds.join(", ")}。Slimデータは検索候補の確認にのみ使用します。`);
     if (incompleteEvents.some(item => item.rawMatches > 0)) warnings.push(`原本の収録件数がSlimより少ない大会があります: ${incompleteEvents.filter(item => item.rawMatches > 0).map(item => `${item.event} (原本${item.rawMatches}件 / Slim${item.slimMatches}件)`).join(", ")}。不足分のスコアは補完していません。`);
     const allDetailGaps = db.prepare(`SELECT event_key, event_id AS event, missing_detail_count AS count FROM events WHERE missing_detail_count > 0 AND source IN (${sources.map(() => "?").join(",")})${scopeKeys.length ? ` AND event_key IN (${scopeKeys.map(() => "?").join(",")})` : ""}`).all(...sources, ...scopeKeys);
-    const detailGaps = opts.player ? allDetailGaps.filter(gap => db.prepare("SELECT 1 FROM participants WHERE event_key = ? AND name_key = ? LIMIT 1").get(gap.event_key, nameKey(playerKeys[0]))) : allDetailGaps;
+    let detailGaps = allDetailGaps;
+    if (opts.player) {
+      const keys = identityNameKeys(playerKeys[0]);
+      detailGaps = allDetailGaps.filter(gap => db.prepare(`SELECT 1 FROM participants WHERE event_key = ? AND name_key IN (${placeholders(keys)}) LIMIT 1`).get(gap.event_key, ...keys));
+    }
     if (detailGaps.length) warnings.push(`試合本体が未保存の記録を含む大会: ${detailGaps.map(item => `${item.event} (${item.count}件)`).join(", ")}。当該部分は出力されません。`);
     if (opts.player && allDetailGaps.length > detailGaps.length) warnings.push(`保存データ全体で${allDetailGaps.length}大会に試合詳細の欠落があり、出場有無を確認できない大会も含まれます。`);
     const output = events.map(event => [event.eventName, event.dateLabel, event.output].filter(Boolean).join("\n")).join("\n\n");

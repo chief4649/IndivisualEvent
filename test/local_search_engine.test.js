@@ -108,6 +108,50 @@ test("matches reordered name tokens but does not merge surname or married-name v
   assert.equal(search.searchPlayers("Ito").length >= 2, true);
 });
 
+test("explicit player aliases search both historical spellings without changing stored output", async t => {
+  const root = makeSnapshot();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "wtt-records", "301.json"), JSON.stringify([
+    normalized("MOREGARDH Truls", "Alias Opponent One"),
+    normalized("Truls MOREGARD", "Alias Opponent Two"),
+    normalized("Mattias FALCK", "Alias Opponent Three"),
+    normalized("KARLSSON Mattias", "Alias Opponent Four"),
+    normalized("KARLSSON Kristian", "Unrelated Opponent"),
+    normalized("MOREGARDH Other", "Another Opponent"),
+    teamMatch("MOREGARDH Truls"),
+  ]));
+  fs.writeFileSync(path.join(root, "wtt-records", "302.json"), JSON.stringify([
+    normalized("MOREGARDH Truls", "Gap Opponent"),
+  ]));
+  fs.writeFileSync(path.join(root, "wtt-records-slim", "302.json"), JSON.stringify([
+    normalized("MOREGARDH Truls", "Gap Opponent"),
+    normalized("Missing Detail Player", "Gap Opponent"),
+  ]));
+  await buildLocalIndex(root);
+  const search = createLocalSearch(root);
+  t.after(search.close);
+
+  for (const alias of ["MOREGARDH Truls", "Truls MOREGARD"]) {
+    const result = search.query({ player: alias, event: "301", discipline: "singles" });
+    assert.equal(result.totalMatches, 3);
+    assert.deepEqual(search.searchPlayers(alias).find(item => item.names.some(name => name === "MOREGARDH Truls" || name === "Truls MOREGARD"))?.names.sort(), ["MOREGARDH Truls", "Truls MOREGARD"]);
+  }
+  for (const alias of ["Mattias FALCK", "KARLSSON Mattias"]) {
+    assert.equal(search.query({ player: alias, event: "301", discipline: "singles" }).totalMatches, 2);
+  }
+
+  const h2h = search.query({ player: "MOREGARD Truls", opponent: "Alias Opponent One", event: "301" });
+  assert.equal(h2h.totalMatches, 1);
+  assert.equal(h2h.events[0].matches[0].competitors[0].name, "MOREGARDH Truls");
+  const teamSingles = search.query({ player: "Truls MOREGARD", opponent: "Opponent Person", event: "301" });
+  assert.equal(teamSingles.totalMatches, 1);
+  assert.equal(teamSingles.events[0].matches[0].competitors[0].name, "MOREGARDH Truls");
+
+  assert.equal(search.query({ player: "Mattias FALCK", opponent: "KARLSSON Kristian", event: "301" }).totalMatches, 0);
+  assert.equal(search.query({ player: "Mattias FALCK", opponent: "MOREGARDH Other", event: "301" }).totalMatches, 0);
+  assert.deepEqual(search.query({ player: "MOREGARD Truls" }).meta.incompleteEvents.map(item => item.event), ["302"]);
+});
+
 test("H2H returns singles only and full team matches retain their details", async t => {
   const root = makeSnapshot();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
