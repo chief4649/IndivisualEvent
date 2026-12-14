@@ -1394,8 +1394,8 @@ function readWttArchive(archiveDir, eventId) {
   }
 }
 
-function readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir = null, options = {}) {
-  const archiveDirs = [
+function getWttArchiveReadDirs(archiveDir, eventId, fallbackArchiveDir, options) {
+  return [
     /^TTE\d+$/i.test(String(eventId || "").trim()) ? options.ittfSlimArchiveDir : null,
     /^TTE\d+$/i.test(String(eventId || "").trim()) ? options.bundledIttfSlimArchiveDir : null,
     options.wttSlimArchiveDir,
@@ -1405,6 +1405,10 @@ function readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir = nu
     archiveDir,
     fallbackArchiveDir,
   ].filter(Boolean);
+}
+
+function readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir = null, options = {}) {
+  const archiveDirs = getWttArchiveReadDirs(archiveDir, eventId, fallbackArchiveDir, options);
   const seen = new Set();
   let bestArchive = null;
   let bestCount = -1;
@@ -3382,6 +3386,7 @@ async function resolveWttRecordSourceByNameDate(eventId, options = {}) {
   ) {
     return cached;
   }
+  if (options.onlyKnownWttRecordSources) return null;
 
   const candidateIds = getBornanResolutionCandidateIds(seed.startDate, seed.endDate);
   const candidates = (await mapWithConcurrency(candidateIds, 24, async (candidateId) => {
@@ -4320,7 +4325,7 @@ async function fetchWttOfficialResults(eventId, take, options = {}) {
     return webgenPayload;
   }
 
-  const archivedPayload = options.refreshWttApi
+  const archivedPayload = options.refreshWttApi && !options.preferOfficialWttArchive
     ? null
     : await fetchWttOfficialResultsFromArchive(eventId);
   if (
@@ -4329,6 +4334,13 @@ async function fetchWttOfficialResults(eventId, take, options = {}) {
     isWttPayloadDateCompatible(archivedPayload, eventId, options) &&
     isWttPayloadSourceCompatible(archivedPayload, eventId, options)
   ) {
+    if (options.preferOfficialWttArchive && (WTT_SUSPICIOUS_RESULT_COUNTS.has(archivedPayload.length) || archivedPayload.length === take)) {
+      const supplemental = await fetchWttOfficialResultsBySubEvents(eventId).catch(() => []);
+      if (supplemental.length > 0 && isWttPayloadDateCompatible(supplemental, eventId, options) &&
+          isWttPayloadSourceCompatible(supplemental, eventId, options)) {
+        return mergeWttOfficialResultPayloads(supplemental, archivedPayload);
+      }
+    }
     return archivedPayload;
   }
 
@@ -4447,6 +4459,56 @@ async function fetchSourceResults(source, eventId, take, options = {}) {
   }
 
   throw new Error(`Unsupported source: ${source}`);
+}
+
+function normalizeWttCoveragePayload(payload) {
+  return (Array.isArray(payload) ? payload : []).map((item) =>
+    isPreNormalizedMatch(item) ? normalizePreNormalizedMatch(item) : normalizeOfficialResultItem(item)).filter(Boolean);
+}
+
+async function fetchOfficialWttCoverageMatches(eventId, take, options) {
+  // A coverage check must never compare the persisted archive with itself.
+  const endDate = Date.parse(getWttResolutionSeedMeta(eventId, options).endDate || "");
+  const payload = await fetchWttOfficialResults(eventId, take, {
+    ...options,
+    refreshWttApi: true,
+    // For older events the live endpoint can be empty; this is WTT's hosted archive.
+    preferOfficialWttArchive: Number.isFinite(endDate) && Date.now() - endDate > 7 * 24 * 60 * 60_000,
+    onlyKnownWttRecordSources: true,
+    retainRawPages: false,
+  });
+  if (!isWttPayloadDateCompatible(payload, eventId, options) || !isWttPayloadSourceCompatible(payload, eventId, options)) {
+    return [];
+  }
+  return normalizeWttCoveragePayload(payload);
+}
+
+function readStoredWttCoverageMatches(eventId, options, { originalOnly = false, maxBytes = 12 * 1024 * 1024 } = {}) {
+  const isIttf = /^TTE\d+$/i.test(eventId);
+  const archiveDir = isIttf ? options.ittfArchiveDir : options.wttArchiveDir;
+  const fallbackDir = isIttf ? options.bundledIttfArchiveDir : options.bundledWttArchiveDir;
+  const readOptions = originalOnly ? {
+    ...options,
+    ittfSlimArchiveDir: null,
+    bundledIttfSlimArchiveDir: null,
+    wttSlimArchiveDir: null,
+    bundledWttSlimArchiveDir: null,
+  } : options;
+  const legacyDirs = originalOnly && isIttf ? [options.wttArchiveDir, options.bundledWttArchiveDir].filter(Boolean) : [];
+  // A large archive is an unchecked stage, not evidence of a missing match.
+  const oversized = [...getWttArchiveReadDirs(archiveDir, eventId, fallbackDir, readOptions), ...legacyDirs].some((dir) =>
+    (fs.statSync(getWttArchivePath(dir, eventId), { throwIfNoEntry: false })?.size || 0) > maxBytes);
+  if (oversized) return { matches: null, skipped: true };
+  const payload = readWttArchiveWithFallback(archiveDir, eventId, fallbackDir, readOptions)
+    || (legacyDirs.length ? readWttArchiveWithFallback(legacyDirs[0], eventId, legacyDirs[1], {
+      wttDateIndexPath: options.wttDateIndexPath,
+      wttArchiveIndexPath: options.wttArchiveIndexPath,
+    }) : null);
+  const matches = payload ? normalizeWttCoveragePayload(payload) : null;
+  return {
+    matches: originalOnly || !matches ? matches : supplementVerifiedWttResults(eventId, matches),
+    skipped: false,
+  };
 }
 
 async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refreshCache, options = {}) {
@@ -6485,6 +6547,7 @@ module.exports = {
   createArgs,
   extractRound,
   fetchOfficialResultsCached,
+  fetchOfficialWttCoverageMatches,
   fetchBornanEventMeta,
   fetchBornanOfficialResults,
   fetchAsianGames2026OfficialResults,
@@ -6506,8 +6569,10 @@ module.exports = {
   normalizeOfficialResultItem,
   normalizeTeamMatch,
   normalizeStandaloneMatch,
+  normalizeWttCoveragePayload,
   parseArgs,
   readZennihonArchive,
+  readStoredWttCoverageMatches,
   readRules,
   readTranslations,
   readWttArchive,

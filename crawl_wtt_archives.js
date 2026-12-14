@@ -13,6 +13,7 @@ const {
   fetchBornanEventMeta,
   getWttPayloadFormat,
   isWttPayloadSourceCompatible,
+  normalizeWttCoveragePayload,
   updateWttArchiveIndexEntry,
   writeWttArchiveIfNotSmaller,
 } = require("./extract_individual_matches");
@@ -20,6 +21,7 @@ const { updatePlayerRecordCandidateIndexForEvents } = require("./build_player_re
 const { applyWttEventMetadataOverride } = require("./wtt_event_metadata_overrides");
 const { refreshWttDateIndex } = require("./wtt_calendar");
 const { refreshParaCalendar } = require("./ittf_para_calendar");
+const { buildMatchCoverageEntries } = require("./match_coverage_audit");
 
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : DEFAULT_DATA_DIR;
 const WTT_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records");
@@ -108,6 +110,7 @@ function parseArgs(argv) {
     skipDerivedIndexes: false,
     skipH2hIndex: false,
     keepRaw: false,
+    auditCoverage: false,
     auditSuspicious: false,
     newestFirst: false,
     includeParaBacklog: false,
@@ -161,6 +164,9 @@ function parseArgs(argv) {
         break;
       case "--keep-raw":
         args.keepRaw = true;
+        break;
+      case "--audit-coverage":
+        args.auditCoverage = true;
         break;
       case "--audit-suspicious":
         args.auditSuspicious = true;
@@ -219,6 +225,7 @@ function printHelp(exitCode = 0) {
     "  --skip-derived-indexes  Do not build slim records or player-record event indexes",
     "  --skip-h2h-index    Do not rebuild the head-to-head index after archiving",
     "  --keep-raw          Keep wtt-records/{event}.json after derived files are built",
+    "  --audit-coverage    Compare crawled event match coverage with stored snapshots",
     "  --audit-suspicious  Re-fetch finished archives with low or capped match counts",
   ].join("\n"));
   process.exit(exitCode);
@@ -543,7 +550,7 @@ function markCrawlSkipped(candidate, reason) {
   });
 }
 
-function runNodeScript(args) {
+function runNodeScript(args, options = {}) {
   return execFileSync(process.execPath, args, {
     cwd: __dirname,
     env: {
@@ -551,8 +558,23 @@ function runNodeScript(args) {
       DATA_DIR,
     },
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
+    input: options.input,
+    timeout: options.timeout,
   });
+}
+
+function captureCoverageOriginal(eventId, rawPath, originals) {
+  if (fs.statSync(rawPath).size > 12 * 1024 * 1024) return;
+  const payload = JSON.parse(fs.readFileSync(rawPath, "utf8"));
+  const normalized = normalizeWttCoveragePayload(payload);
+  originals[eventId] = buildMatchCoverageEntries(normalized);
+}
+
+function printCoverageFindings(output) {
+  for (const line of String(output || "").split(/\r?\n/)) {
+    if (line.startsWith("[match-coverage] ")) console.log(line);
+  }
 }
 
 function buildDerivedArchiveFiles(eventId, args) {
@@ -608,6 +630,13 @@ function buildDerivedArchiveFiles(eventId, args) {
   const isParaCalendarEvent = Boolean(readJson(WTT_DATE_INDEX_PATH)[eventId]?.calendarSource);
   const isEttuEvent = applyWttEventMetadataOverride(eventId).resultSource === "ettu";
   if (!args.keepRaw && !isParaCalendarEvent && !isEttuEvent && rawExists) {
+    if (args.auditCoverage) {
+      try {
+        captureCoverageOriginal(String(eventId), rawPath, args.coverageOriginals);
+      } catch (error) {
+        console.error(`match-coverage capture failed: ${eventId} ${error?.message || error}`);
+      }
+    }
     fs.rmSync(rawPath, { force: true });
     rawDeleted = !fs.existsSync(rawPath);
   }
@@ -760,6 +789,7 @@ async function archiveEvent(candidate, args) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
+  args.coverageOriginals = {};
   try {
     const calendar = await refreshWttDateIndex(path.join(DATA_DIR, "wtt-date-index.json"));
     console.log(`calendar: fetched ${calendar.rowCount} rows, refreshed ${calendar.updated} dates`);
@@ -789,12 +819,13 @@ async function main() {
     console.log(`${index + 1}. ${candidate.eventId} ${dateLabel} ${candidate.title}${candidate.teamDetailsNeedRefresh ? ` [team details missing: ${candidate.teamDetailsMissingCount}]` : ""}`.trim());
   });
 
-  if (args.dryRun || candidates.length === 0) {
+  if (args.dryRun) {
     return;
   }
 
   const summary = { archived: 0, repaired: 0, skipped: 0, failed: 0, derivedFailed: 0 };
   const headToHeadEventIds = new Set();
+  const newlyArchivedEventIds = [];
   for (let index = 0; index < candidates.length; index += 1) {
     const candidate = candidates[index];
     try {
@@ -818,6 +849,7 @@ async function main() {
       const result = await archiveEvent(candidate, args);
       if (result.status === "archived") {
         summary.archived += 1;
+        newlyArchivedEventIds.push(String(result.eventId));
         console.log(`archived: ${result.eventId} (${result.matches} matches)`);
         let candidateIndexResult = null;
         try {
@@ -866,6 +898,31 @@ async function main() {
     } catch (error) {
       summary.derivedFailed += 1;
       console.error(`head-to-head-index failed: ${error?.message || error}`);
+    }
+  }
+
+  if (args.auditCoverage) {
+    try {
+      const auditInput = JSON.stringify({
+        recentEventIds: [...new Set([...newlyArchivedEventIds, ...Object.keys(args.coverageOriginals)])],
+        originals: args.coverageOriginals,
+        take: args.take,
+        delayMs: args.delayMs,
+      });
+      const output = runNodeScript([
+        "--max-old-space-size=96",
+        "--max-semi-space-size=4",
+        "-r",
+        "./runtime_legacy_ittf_patch.js",
+        "server.js",
+        "--audit-match-coverage",
+      ], { input: auditInput, timeout: 4 * 60 * 1000 });
+      printCoverageFindings(output);
+    } catch (error) {
+      printCoverageFindings(error?.stdout);
+      const tail = String(error?.stderr || "").trim().split(/\r?\n/).slice(-8).join("\n");
+      summary.derivedFailed += 1;
+      console.error(`match-coverage audit failed: ${error?.message || error}${tail ? `\n${tail}` : ""}`);
     }
   }
 

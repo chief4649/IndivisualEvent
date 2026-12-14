@@ -28,6 +28,8 @@ const {
 const { isPlayerRecordDoublesMatch } = require("./player_record_display_filters");
 const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerifiedUnplayedTeamSlot } = require("./player_record_verified_sources");
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
+const { buildMatchCoverageEntries, makeMatchCoverageEntry } = require("./match_coverage_audit");
+const { runNightlyMatchCoverage, selectCoverageEvents } = require("./nightly_match_coverage");
 const { createMirrorSource } = require("./local_mirror");
 const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
 const compareNumericText = new Intl.Collator("en", { numeric: true }).compare;
@@ -40,6 +42,7 @@ const {
   buildJaRoundContext,
   createArgs,
   fetchOfficialResultsCached,
+  fetchOfficialWttCoverageMatches,
   getWttEventLifecycleMeta,
   getProcessedMatches,
   inferGender,
@@ -50,6 +53,7 @@ const {
   normalizeSource,
   isWttPayloadSourceCompatible,
   readRules,
+  readStoredWttCoverageMatches,
   readTranslations,
   readWttDateIndex,
   renderOutput,
@@ -133,6 +137,7 @@ const HEAD_TO_HEAD_DELTA_INDEX_DIR = path.join(PLAYER_RECORDS_INDEX_DIR, "head-t
 const HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH = path.join(PLAYER_RECORDS_INDEX_DIR, "head-to-head-delta-manifest.json");
 const HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR = path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, "pairs");
 const WTT_CRAWL_STATUS_PATH = path.join(DATA_DIR, "wtt-crawl-status.json");
+const MATCH_COVERAGE_STATUS_PATH = path.join(CACHE_DIR, "match-coverage-status.json");
 const PLAYER_RECORD_MATCH_SHARDS_DIR = path.join(PLAYER_RECORDS_INDEX_DIR, "player-record-match-shards");
 const BUNDLED_HEAD_TO_HEAD_PLAYER_INDEX_PATH = path.join(BUNDLED_PLAYER_RECORDS_INDEX_DIR, "head-to-head-players.json");
 const BUNDLED_HEAD_TO_HEAD_PAIR_SHARDS_DIR = path.join(BUNDLED_PLAYER_RECORDS_INDEX_DIR, "head-to-head-pairs");
@@ -609,6 +614,10 @@ function buildHealthPayloadUncached() {
         hourJst: WTT_NIGHTLY_CRAWL_HOUR_JST,
         minuteJst: WTT_NIGHTLY_CRAWL_MINUTE_JST,
         status: readWttCrawlStatus(),
+        coverageAudit: {
+          enabled: WTT_NIGHTLY_CRAWL_ENABLED && Boolean(ADMIN_TOKEN),
+          lastRun: readJsonFileSafe(MATCH_COVERAGE_STATUS_PATH)?.stats || null,
+        },
       },
       headToHeadBuildRunning: Boolean(headToHeadIndexBuildProcess),
       derivedIndexBuilds: [...autoDerivedIndexBuilds],
@@ -2920,6 +2929,7 @@ function buildWttCrawlArgs(searchParams) {
   if (parseBoolean(searchParams.get("skipH2hIndex")) || process.env.WTT_NIGHTLY_CRAWL_SKIP_H2H_INDEX === "1") {
     args.push("--skip-h2h-index");
   }
+  if (parseBoolean(searchParams.get("auditCoverage"))) args.push("--audit-coverage");
   if (parseBoolean(searchParams.get("newestFirst"))) {
     args.push("--newest-first");
   }
@@ -3016,6 +3026,12 @@ function handleAdminWttCrawlStart(request, response) {
   child.stdout.on("data", (chunk) => {
     outputTail = appendTail(outputTail, chunk);
   });
+  if (args.includes("--audit-coverage")) {
+    const lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    lines.on("line", (line) => {
+      if (line.startsWith("[match-coverage] ")) console.warn(line);
+    });
+  }
   child.stderr.on("data", (chunk) => {
     errorTail = appendTail(errorTail, chunk);
   });
@@ -3091,7 +3107,7 @@ async function checkAndStartNightlyWttCrawl() {
   }
 
   try {
-    const response = await fetch(`http://127.0.0.1:${PORT}/api/admin/crawl-wtt?newestFirst=1`, {
+    const response = await fetch(`http://127.0.0.1:${PORT}/api/admin/crawl-wtt?newestFirst=1&auditCoverage=1`, {
       method: "POST",
       headers: {
         authorization: `Bearer ${ADMIN_TOKEN}`,
@@ -10997,6 +11013,143 @@ async function runHeadToHeadIndexBuildCli() {
   }, null, 2));
 }
 
+function getMatchCoveragePairDirectorySelector() {
+  const candidates = [
+    [HEAD_TO_HEAD_INDEX_MANIFEST_PATH, HEAD_TO_HEAD_PLAYER_INDEX_PATH, HEAD_TO_HEAD_PAIR_SHARDS_DIR],
+    [BUNDLED_HEAD_TO_HEAD_INDEX_MANIFEST_PATH, BUNDLED_HEAD_TO_HEAD_PLAYER_INDEX_PATH, BUNDLED_HEAD_TO_HEAD_PAIR_SHARDS_DIR],
+  ];
+  const active = candidates.map(([manifestPath, indexPath, directory]) => ({
+    manifest: readJsonFileSafe(manifestPath), indexPath, directory,
+  })).find(({ manifest, indexPath }) => manifest?.version === HEAD_TO_HEAD_INDEX_VERSION && fs.existsSync(indexPath));
+  const base = active?.manifest;
+  const delta = active?.directory === HEAD_TO_HEAD_PAIR_SHARDS_DIR
+    ? readJsonFileSafe(HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH) : null;
+  const deltaEvents = new Set(delta?.version === HEAD_TO_HEAD_DELTA_INDEX_VERSION && delta.pairRecordIndex &&
+    delta.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION ? (delta.eventIds || []).map(String) : []);
+
+  return (eventId, file) => {
+    if (!file || !base?.pairRecordIndex || base.pairRecordIndexVersion !== HEAD_TO_HEAD_PAIR_INDEX_VERSION ||
+        !fs.existsSync(active.directory)) return null;
+    if (deltaEvents.has(eventId)) {
+      const entry = readJsonFileSafe(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`));
+      const signature = delta.eventSignatures?.[eventId] || entry?.signature;
+      if (entry?.version === HEAD_TO_HEAD_DELTA_INDEX_VERSION && String(entry.eventId) === eventId &&
+          entry.signature === signature && entry.pairRecordIndex && entry.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION) {
+        return isHeadToHeadPairIndexEventCurrent(file, signature, delta.generatedAt)
+          ? path.join(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR, eventId) : null;
+      }
+    }
+    return isHeadToHeadPairIndexEventCurrent(file, base.eventSignatures?.[eventId], base.generatedAt)
+      ? active.directory : null;
+  };
+}
+
+function getEligibleMatchCoverageEntries(matches, singlesOnly = false) {
+  const entries = [];
+  const add = (match, parent = null) => {
+    if (!hasCompleteHeadToHeadParticipants(match)) return;
+    if (singlesOnly && ((!parent && match.discipline && match.discipline !== "singles") ||
+        !isSinglesHeadToHeadMatch(match) || getWinnerIndexForRecord(match) === null)) return;
+    const entry = makeMatchCoverageEntry(match, parent);
+    if (entry.documentCode && entry.hasResult) entries.push(entry);
+  };
+  for (const match of matches) {
+    if (match.matchType === "individual") add(match);
+    if (match.matchType === "team") for (const child of match.singles || []) add(child, match);
+  }
+  return entries;
+}
+
+function getIndexedPlayerMatchCoverageEntries(index) {
+  const referenced = new Set();
+  for (const records of Object.values(index.players || {})) {
+    if (Array.isArray(records)) records.forEach((id) => referenced.add(id));
+  }
+  return [...referenced].map((id) => index.matches?.[id]).filter((entry) => entry?.record)
+    .map(({ record, documentCode, categoryName, roundLabel }) => makeMatchCoverageEntry({
+      ...record,
+      documentCode,
+      categoryName,
+      roundLabel,
+      competitors: [record.left, record.right],
+    }));
+}
+
+async function runMatchCoverageAuditCli() {
+  try { require("node:os").setPriority(10); } catch { /* optional on constrained hosts */ }
+  const explicitIds = parsePlayerRecordEventIndexArgs(process.argv.slice(2)).eventIds;
+  const input = explicitIds ? {} : JSON.parse(fs.readFileSync(0, "utf8") || "{}");
+  const previous = readJsonFileSafe(MATCH_COVERAGE_STATUS_PATH);
+  const attempted = { ...previous?.attemptedAt };
+  const searchIndex = readWttSearchIndex();
+  const dateIndex = readWttDateIndex(WTT_DATE_INDEX_PATH);
+  const archiveIndex = readWttArchiveIndex();
+  const ittfIndex = getIttfEventIndex();
+  const eventNames = getEventNamesMap();
+  const snapshot = new Map(getWttRecordFileSnapshot().map((file) => [String(file.eventId), file]));
+  const knownIds = explicitIds || new Set([
+    ...Object.keys(searchIndex), ...Object.keys(dateIndex), ...Object.keys(archiveIndex), ...Object.keys(ittfIndex), ...snapshot.keys(),
+  ]);
+  const todayJst = new Date(Date.now() + 9 * 60 * 60_000).toISOString().slice(0, 10);
+  const catalog = [...knownIds].filter(isRecordEventId).flatMap((eventId) => {
+    const meta = getEventRecordMeta(eventId, searchIndex, dateIndex, archiveIndex, eventNames);
+    if (searchIndex[eventId]?.cancelled || dateIndex[eventId]?.cancelled || ittfIndex[eventId]?.cancelled ||
+        !parseDateOnly(meta.endDate) || meta.endDate >= todayJst) return [];
+    return [{ eventId, title: meta.eventName, endDate: meta.endDate, meta }];
+  });
+  const limit = Math.min(12, Math.max(1, Number(process.env.WTT_NIGHTLY_COVERAGE_LIMIT) || 8));
+  const events = explicitIds ? catalog.slice(0, 12) : selectCoverageEvents(catalog, input.recentEventIds || [], attempted, limit);
+  const metaById = new Map(events.map(({ eventId, meta }) => [eventId, meta]));
+  const getPairDirectory = getMatchCoveragePairDirectorySelector();
+  const getOptions = (eventId) => ({
+    ...buildOptions(new URLSearchParams({ event: eventId })),
+    wttDateIndexPath: WTT_DATE_INDEX_PATH,
+    wttRecordResolutionCachePath: path.join(CACHE_DIR, "wtt-record-source-resolutions.json"),
+  });
+  await runNightlyMatchCoverage({
+    events,
+    attempted,
+    delayMs: explicitIds ? 0 : Math.min(5000, Math.max(1000, Number(input.delayMs) || 2000)),
+    fetchOfficial: (eventId) => fetchOfficialWttCoverageMatches(eventId, Math.min(1200, Math.max(1, Number(input.take) || 1200)), getOptions(eventId)),
+    readViews: async (eventId, officialMatches) => {
+      const options = getOptions(eventId);
+      const file = snapshot.get(eventId);
+      const stored = readStoredWttCoverageMatches(eventId, options, { originalOnly: true });
+      const output = readStoredWttCoverageMatches(eventId, options);
+      const savedBeforeCleanup = input.originals?.[eventId];
+      let original = null;
+      let originalSource = "not_retained";
+      if (Array.isArray(savedBeforeCleanup)) {
+        original = savedBeforeCleanup;
+        originalSource = "raw_before_cleanup";
+      } else if (stored.matches) {
+        original = buildMatchCoverageEntries(stored.matches);
+        originalSource = "raw";
+      } else if (!stored.skipped && !output.skipped && !file && !output.matches) {
+        original = [];
+        originalSource = "not_saved";
+      }
+      const h2hDirectory = getPairDirectory(eventId, file);
+      const playerIndex = file ? await readPlayerRecordEventIndex(eventId, file) : null;
+      const searchMatches = file && (!playerIndex || !h2hDirectory) && (file.parseSize || file.size) <= 12 * 1024 * 1024
+        ? filterPlayerRecordMatchesForEvent(getParsedPlayerRecordArchive(file).normalizedMatches, file, metaById.get(eventId)) : null;
+      return {
+        original,
+        originalSource,
+        output: output.skipped ? null : buildMatchCoverageEntries(output.matches),
+        playerRecordsExpected: getEligibleMatchCoverageEntries(officialMatches),
+        playerRecords: playerIndex ? getIndexedPlayerMatchCoverageEntries(playerIndex)
+          : searchMatches ? getEligibleMatchCoverageEntries(searchMatches) : null,
+        h2hExpected: getEligibleMatchCoverageEntries(officialMatches, true),
+        h2hDirectory,
+        h2hFallback: searchMatches ? getEligibleMatchCoverageEntries(searchMatches, true) : null,
+      };
+    },
+    saveProgress: (stats, attemptedAt) => writeCompactJsonFileAtomic(MATCH_COVERAGE_STATUS_PATH, { stats, attemptedAt }),
+    log: (report) => console.log(`[match-coverage] ${JSON.stringify(report)}`),
+  });
+}
+
 function parsePlayerRecordEventIndexArgs(argv) {
   const args = {
     eventIds: null,
@@ -11354,7 +11507,12 @@ async function runHeadToHeadQueryWorkerCli() {
   }
 }
 
-if (process.argv.includes("--backfill-head-to-head-round-index")) {
+if (process.argv.includes("--audit-match-coverage")) {
+  runMatchCoverageAuditCli().catch((error) => {
+    console.error(error?.message || error);
+    process.exitCode = 1;
+  });
+} else if (process.argv.includes("--backfill-head-to-head-round-index")) {
   try {
     runHeadToHeadRoundIndexBackfillCli();
   } catch (error) {
