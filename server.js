@@ -54,6 +54,7 @@ const {
   readWttDateIndex,
   renderOutput,
   translateRoundJa,
+  translateRoundJaForMatch,
 } = require("./extract_individual_matches");
 const HOST = process.env.HOST || "0.0.0.0";
 const PORT = Number(process.env.PORT || 3000);
@@ -124,6 +125,8 @@ const HEAD_TO_HEAD_PLAYER_INDEX_PATH = path.join(PLAYER_RECORDS_INDEX_DIR, "head
 const HEAD_TO_HEAD_PAIR_SHARDS_DIR = path.join(PLAYER_RECORDS_INDEX_DIR, "head-to-head-pairs");
 const HEAD_TO_HEAD_INDEX_MANIFEST_PATH = path.join(PLAYER_RECORDS_INDEX_DIR, "head-to-head-manifest.json");
 const HEAD_TO_HEAD_INDEX_STATUS_PATH = path.join(PLAYER_RECORDS_INDEX_DIR, "head-to-head-status.json");
+const HEAD_TO_HEAD_ROUND_INDEX_PATH = path.join(PLAYER_RECORDS_INDEX_DIR, "head-to-head-rounds.json");
+const HEAD_TO_HEAD_ROUND_INDEX_VERSION = 1;
 const HEAD_TO_HEAD_DELTA_INDEX_VERSION = 1;
 const HEAD_TO_HEAD_PAIR_INDEX_VERSION = 1;
 const HEAD_TO_HEAD_DELTA_INDEX_DIR = path.join(PLAYER_RECORDS_INDEX_DIR, "head-to-head-delta");
@@ -3386,6 +3389,29 @@ function buildRoundContextsByCategory(matches) {
   ]));
 }
 
+function getHeadToHeadCategoryKey(match) {
+  return String(match?.categoryName || "").trim();
+}
+
+function buildHeadToHeadRoundContexts(matches) {
+  // Main output numbers each category's knockout rounds from its first round.
+  const categories = new Map();
+  for (const match of matches) {
+    const key = getHeadToHeadCategoryKey(match);
+    if (!categories.has(key)) categories.set(key, []);
+    categories.get(key).push(match);
+  }
+  return Object.fromEntries([...categories].map(([key, categoryMatches]) => {
+    const { knockoutRoundNumbers, hasPreliminaryStage } = buildJaRoundContext(categoryMatches);
+    const numberedRounds = Object.fromEntries(Object.entries(knockoutRoundNumbers)
+      .filter(([round]) => round.startsWith("round_of_")));
+    return [key, {
+      ...(hasPreliminaryStage ? { hasPreliminaryStage } : {}),
+      ...(Object.keys(numberedRounds).length > 0 ? { knockoutRoundNumbers: numberedRounds } : {}),
+    }];
+  }));
+}
+
 function getRoundOptionValue(match, context) {
   if (!["round_of_128", "round_of_64", "round_of_32", "round_of_16"].includes(match.roundKey)) {
     return String(match.roundLabel || "").trim();
@@ -5205,7 +5231,7 @@ function enqueueAutoHeadToHeadIndexUpdate(eventId) {
   return run;
 }
 
-function scheduleHeadToHeadIndexReconciliation() {
+function scheduleHeadToHeadIndexReconciliation({ backfillRounds = true } = {}) {
   if (
     AUTO_DERIVED_INDEX_DISABLED ||
     !HEAD_TO_HEAD_STARTUP_RECONCILE_ENABLED ||
@@ -5216,13 +5242,24 @@ function scheduleHeadToHeadIndexReconciliation() {
 
   const timer = setTimeout(() => {
     if (getEttuHistoryImportPid(DATA_DIR)) {
-      scheduleHeadToHeadIndexReconciliation();
+      scheduleHeadToHeadIndexReconciliation({ backfillRounds });
       return;
     }
     try {
       const manifest = readJsonFileSafe(HEAD_TO_HEAD_INDEX_MANIFEST_PATH);
       const snapshot = getWttRecordFileSnapshot();
       const effective = getHeadToHeadEffectiveEventIndex(manifest);
+      if (backfillRounds && getHeadToHeadRoundBackfillFiles(snapshot, effective.eventIds).length > 0) {
+        const run = autoHeadToHeadIndexUpdatePromise.then(() => spawnDerivedIndexProcess([
+          "--max-old-space-size=96", "--max-semi-space-size=4", "-r", "./runtime_legacy_ittf_patch.js",
+          "server.js", "--backfill-head-to-head-round-index",
+        ], "backfill-head-to-head-round-index"));
+        autoHeadToHeadIndexUpdatePromise = run.catch((error) => {
+          console.error("[head-to-head-index] round metadata backfill failed:", error?.message || error);
+        });
+        autoHeadToHeadIndexUpdatePromise.then(() => scheduleHeadToHeadIndexReconciliation({ backfillRounds: false }));
+        return;
+      }
       const staleEventIds = snapshot
         .filter((file) => !effective.eventIds.has(String(file.eventId)) ||
           !isHeadToHeadPairIndexEventCurrent(
@@ -5252,7 +5289,7 @@ function scheduleHeadToHeadIndexReconciliation() {
         .then(() => {
           // Recheck the snapshot after each bounded batch. This guarantees that
           // a backlog is drained without starting an expensive full rebuild.
-          scheduleHeadToHeadIndexReconciliation();
+          scheduleHeadToHeadIndexReconciliation({ backfillRounds: false });
         })
         .catch((error) => {
           console.error("[head-to-head-index] background reconcile failed:", error?.message || error);
@@ -8258,6 +8295,60 @@ function getHeadToHeadEventFileSignature(file) {
   ].join(":");
 }
 
+let headToHeadRoundIndexCache;
+
+function getHeadToHeadRoundIndex(revision = getPathStatToken(HEAD_TO_HEAD_ROUND_INDEX_PATH)) {
+  if (headToHeadRoundIndexCache?.revision !== revision) {
+    const index = readJsonFileSafe(HEAD_TO_HEAD_ROUND_INDEX_PATH);
+    headToHeadRoundIndexCache = {
+      revision,
+      events: index?.version === HEAD_TO_HEAD_ROUND_INDEX_VERSION ? (index.events || {}) : {},
+    };
+  }
+  return headToHeadRoundIndexCache.events;
+}
+
+function writeHeadToHeadRoundIndex(events) {
+  try {
+    writeCompactJsonFileAtomic(HEAD_TO_HEAD_ROUND_INDEX_PATH, {
+      version: HEAD_TO_HEAD_ROUND_INDEX_VERSION,
+      events: { ...getHeadToHeadRoundIndex(), ...events },
+    });
+  } catch (error) {
+    console.error("[head-to-head-index] round metadata write failed:", error?.message || error);
+  }
+}
+
+function getHeadToHeadRoundBackfillFiles(snapshot, indexedEventIds) {
+  const roundIndex = getHeadToHeadRoundIndex();
+  return snapshot.filter((file) => indexedEventIds.has(String(file.eventId)) &&
+    roundIndex[file.eventId]?.signature !== getHeadToHeadEventFileSignature(file));
+}
+
+function buildHeadToHeadRoundIndexEntry(file, matches) {
+  return {
+    signature: getHeadToHeadEventFileSignature(file),
+    categories: buildHeadToHeadRoundContexts(matches),
+  };
+}
+
+function runHeadToHeadRoundIndexBackfillCli() {
+  try { require("node:os").setPriority(10); } catch { /* optional on constrained hosts */ }
+  const manifest = readJsonFileSafe(HEAD_TO_HEAD_INDEX_MANIFEST_PATH);
+  const effective = getHeadToHeadEffectiveEventIndex(manifest);
+  const files = getHeadToHeadRoundBackfillFiles(getWttRecordFileSnapshot(), effective.eventIds);
+  const events = {};
+  for (const file of files) {
+    try {
+      const { normalizedMatches } = getParsedPlayerRecordArchive(file);
+      events[file.eventId] = buildHeadToHeadRoundIndexEntry(file, normalizedMatches);
+    } catch (error) {
+      console.warn(`[head-to-head-index] round metadata unavailable for ${file.eventId}: ${error.message}`);
+    }
+  }
+  if (Object.keys(events).length > 0) writeHeadToHeadRoundIndex(events);
+}
+
 function isHeadToHeadPairIndexEventCurrent(file, indexedSignature, indexGeneratedAt = null) {
   if (!indexedSignature) {
     return false;
@@ -9182,8 +9273,7 @@ function getParsedHeadToHeadArchive(file, playerANeedles, playerBNeedles, eventM
     );
     return {
       normalizedMatches,
-      contextsByCategory: buildRoundContextsByCategory(allNormalizedMatches),
-      fallbackRoundContext: buildJaRoundContext(allNormalizedMatches),
+      roundContexts: buildHeadToHeadRoundContexts(allNormalizedMatches),
     };
   }
 
@@ -9202,8 +9292,7 @@ function getParsedHeadToHeadArchive(file, playerANeedles, playerBNeedles, eventM
 
   return {
     normalizedMatches,
-    contextsByCategory: parsedArchive.contextsByCategory,
-    fallbackRoundContext: parsedArchive.fallbackRoundContext,
+    roundContexts: buildHeadToHeadRoundContexts(parsedArchive.normalizedMatches),
   };
 }
 
@@ -9214,15 +9303,21 @@ function pushHeadToHeadMatch(matches, match, playerAIndex, playerBIndex, transla
   }
 
   const sourceMatch = parentMatch || match;
+  const roundKey = sourceMatch.roundKey || match.roundKey;
+  const roundLabel = sourceMatch.roundLabel || match.roundLabel;
+  // A legacy shard may not yet have draw metadata. Keep the official round
+  // rather than guessing an ordinal from the draw size of this round alone.
+  const displayedRound = !roundContext && /^round_of_(256|128|64|32|16)$/.test(roundKey)
+    ? roundLabel || roundKey
+    : translateRoundJaForMatch({
+        roundKey,
+        roundLabel,
+        source: sourceMatch.source,
+        discipline: parentMatch ? "teams" : sourceMatch.discipline,
+      }, translations, rules, roundContext);
   matches.push({
     categoryName: sourceMatch.categoryName || match.categoryName || "",
-    roundLabel: translateRoundJa(
-      sourceMatch.roundKey || match.roundKey,
-      sourceMatch.roundLabel || match.roundLabel,
-      translations,
-      rules,
-      roundContext,
-    ),
+    roundLabel: displayedRound,
     line: buildHeadToHeadMatchLine(match, translations),
     documentCode: match.documentCode || sourceMatch.documentCode || "",
     winner: winnerIndex === playerAIndex ? "a" : winnerIndex === playerBIndex ? "b" : null,
@@ -9245,8 +9340,7 @@ async function collectHeadToHeadMatches(snapshot, playerANeedles, playerBNeedles
     const eventMeta = getEventRecordMeta(file.eventId, searchIndex, dateIndex, archiveIndex, eventNames);
     const {
       normalizedMatches,
-      contextsByCategory,
-      fallbackRoundContext,
+      roundContexts,
     } = getParsedHeadToHeadArchive(file, playerANeedles, playerBNeedles, eventMeta);
     if (!Array.isArray(normalizedMatches) || normalizedMatches.length === 0) {
       continue;
@@ -9256,7 +9350,7 @@ async function collectHeadToHeadMatches(snapshot, playerANeedles, playerBNeedles
     const matches = [];
 
     for (const match of normalizedMatches) {
-      const matchRoundContext = contextsByCategory.get(getRoundContextKey(match)) || fallbackRoundContext;
+      const matchRoundContext = roundContexts[getHeadToHeadCategoryKey(match)];
       scannedMatches += 1;
 
       if (match.matchType === "individual") {
@@ -9379,6 +9473,7 @@ async function buildHeadToHeadPersistentIndex(snapshot, signature, options = {})
     records: {},
     recordAliases: {},
   };
+  const roundEvents = {};
   let parsedEvents = 0;
   let scannedMatches = 0;
   let indexedLinks = 0;
@@ -9399,6 +9494,9 @@ async function buildHeadToHeadPersistentIndex(snapshot, signature, options = {})
       contextsByCategory,
       fallbackRoundContext,
     } = getParsedPlayerRecordArchive(file);
+    if (buildHeadToHeadPairShardIndex) {
+      roundEvents[file.eventId] = buildHeadToHeadRoundIndexEntry(file, normalizedMatches);
+    }
     const eventMatches = filterPlayerRecordMatchesForEvent(normalizedMatches, file, eventMeta);
     if (!Array.isArray(eventMatches) || eventMatches.length === 0) {
       if (typeof options.onEvent === "function") {
@@ -9560,6 +9658,7 @@ async function buildHeadToHeadPersistentIndex(snapshot, signature, options = {})
       records: index.records,
       recordAliases: index.recordAliases,
     });
+    if (buildHeadToHeadPairShardIndex) writeHeadToHeadRoundIndex(roundEvents);
     writeJsonFileAtomic(HEAD_TO_HEAD_INDEX_MANIFEST_PATH, manifest);
   }
   return {
@@ -9572,6 +9671,7 @@ async function buildHeadToHeadPersistentIndex(snapshot, signature, options = {})
       recordAliases: index.recordAliases,
     },
     manifest,
+    roundEvents,
   };
 }
 
@@ -9680,6 +9780,7 @@ async function runHeadToHeadIndexIncrementalCli() {
         pairRecordShardDir: eventPairShardDir,
         pairRecordCount: delta.manifest.pairRecordCount || 0,
       });
+      if (delta.roundEvents[eventId]) writeHeadToHeadRoundIndex(delta.roundEvents);
       deltaEventIds.add(eventId);
       deltaEventSignatures[eventId] = getHeadToHeadEventFileSignature(file);
       writeCompactJsonFileAtomic(HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH, {
@@ -9708,7 +9809,7 @@ async function runHeadToHeadIndexIncrementalCli() {
   console.log(JSON.stringify(result, null, 2));
 }
 
-async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANeedles, playerBNeedles, snapshot) {
+async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANeedles, playerBNeedles, snapshot, roundIndexRevision) {
   const index = indexState?.index;
   if (!index?.players) {
     return null;
@@ -9716,7 +9817,7 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
 
   const currentEventIds = new Set((snapshot || []).map((file) => String(file.eventId)));
   const pairDeltaEventIds = new Set((index.pairDeltaEventIds || []).map(String));
-  const pairIndexEventIds = new Set(
+  const indexedEventFiles = new Map(
     (snapshot || [])
       .filter((file) => {
         const eventId = String(file.eventId);
@@ -9725,23 +9826,24 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
           : index.pairShardEventSignatures?.[eventId];
         return isHeadToHeadPairIndexEventCurrent(file, signature, indexState.generatedAt);
       })
-      .map((file) => String(file.eventId)),
+      .map((file) => [String(file.eventId), file]),
   );
-  if (index.pairShardsDir && pairIndexEventIds.size > 0) {
+  if (index.pairShardsDir && indexedEventFiles.size > 0) {
     const pairResult = await collectHeadToHeadMatchesFromPairIndex(
       index,
       playerANeedles,
       playerBNeedles,
-      pairIndexEventIds,
+      indexedEventFiles,
+      roundIndexRevision,
     );
     if (pairResult) {
       const candidate = getHeadToHeadCandidateEventIds(index, playerANeedles, playerBNeedles);
       const found = new Set(pairResult.candidateEventIds);
       const candidateEventIds = new Set(
         [...candidate.eventIds].filter((eventId) =>
-          !pairIndexEventIds.has(eventId) || (candidate.pairEventIds?.has(eventId) && !found.has(eventId))),
+          !indexedEventFiles.has(eventId) || (candidate.pairEventIds?.has(eventId) && !found.has(eventId))),
       );
-      const coversSnapshot = pairIndexEventIds.size === currentEventIds.size;
+      const coversSnapshot = indexedEventFiles.size === currentEventIds.size;
       if (coversSnapshot && candidateEventIds.size === 0) {
         return { ...pairResult, pairIndexCoversSnapshot: true };
       }
@@ -9760,7 +9862,7 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
       });
       return {
         ...merged,
-        pairIndexEventCount: pairIndexEventIds.size,
+        pairIndexEventCount: indexedEventFiles.size,
         pairIndexCoversSnapshot: coversSnapshot,
       };
     }
@@ -9799,7 +9901,7 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
   };
 }
 
-async function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, playerBNeedles, allowedEventIds = null) {
+async function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, playerBNeedles, indexedEventFiles, roundIndexRevision) {
   const translations = readTranslations(TRANSLATIONS_PATH);
   const rules = readRules(RULES_PATH);
   const playerAKeys = getHeadToHeadIndexPlayerKeys(index, playerANeedles);
@@ -9821,12 +9923,13 @@ async function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, play
   const eventsById = new Map();
   let scannedMatches = 0;
   let indexedRecords = 0;
+  const roundIndex = getHeadToHeadRoundIndex(roundIndexRevision);
   const indexedPairs = await getHeadToHeadIndexedPairs(index, pairKeys);
   pairKeys.forEach((pairKey) => {
     (indexedPairs.get(pairKey) || []).forEach((entry) => {
-      if (allowedEventIds && !allowedEventIds.has(String(entry?.event?.event || ""))) {
-        return;
-      }
+      const eventId = String(entry?.event?.event || "");
+      const file = indexedEventFiles.get(eventId);
+      if (!file) return;
       scannedMatches += 1;
       const payload = entry?.match;
       const competitors = Array.isArray(payload?.competitors) ? payload.competitors : [];
@@ -9866,10 +9969,6 @@ async function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, play
         return;
       }
       const event = entry.event || {};
-      const eventId = String(event.event || "");
-      if (!eventId) {
-        return;
-      }
       if (!eventsById.has(eventId)) {
         eventsById.set(eventId, {
           ...event,
@@ -9877,7 +9976,11 @@ async function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, play
         });
       }
       const output = [];
-      pushHeadToHeadMatch(output, match, playerAIndex, playerBIndex, translations, rules, null, parent);
+      const eventRounds = roundIndex[eventId];
+      const roundContext = eventRounds?.signature === getHeadToHeadEventFileSignature(file)
+        ? eventRounds.categories?.[getHeadToHeadCategoryKey(parent || match)]
+        : undefined;
+      pushHeadToHeadMatch(output, match, playerAIndex, playerBIndex, translations, rules, roundContext, parent);
       if (output.length > 0) {
         eventsById.get(eventId).matches.push(output[0]);
         indexedRecords += 1;
@@ -9927,9 +10030,11 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
   const snapshot = getWttRecordFileSnapshot();
   const signature = getPlayerRecordCacheSignature(snapshot);
   const persistentIndexSignature = getHeadToHeadPersistentIndexSignature(snapshot);
+  const roundIndexRevision = getPathStatToken(HEAD_TO_HEAD_ROUND_INDEX_PATH);
   const cacheKey = [
     persistentIndexSignature,
     diskRevision,
+    roundIndexRevision,
     skipPersistentIndex,
     playerAName,
     playerATranslatedName,
@@ -9950,7 +10055,7 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
   const persistentIndex = skipPersistentIndex ? null : await getHeadToHeadPersistentIndex(persistentIndexSignature, diskRevision);
   const indexLoadMs = Date.now() - indexLoadStartedAt;
   if (persistentIndex) {
-    let indexed = await collectHeadToHeadMatchesFromPersistentIndex(persistentIndex, playerANeedles, playerBNeedles, snapshot);
+    let indexed = await collectHeadToHeadMatchesFromPersistentIndex(persistentIndex, playerANeedles, playerBNeedles, snapshot, roundIndexRevision);
     if (indexed) {
       let deltaEventCount = 0;
       let liveEventCount = 0;
@@ -11249,7 +11354,14 @@ async function runHeadToHeadQueryWorkerCli() {
   }
 }
 
-if (process.argv.includes("--update-head-to-head-index")) {
+if (process.argv.includes("--backfill-head-to-head-round-index")) {
+  try {
+    runHeadToHeadRoundIndexBackfillCli();
+  } catch (error) {
+    console.error(error.stack || error.message || String(error));
+    process.exitCode = 1;
+  }
+} else if (process.argv.includes("--update-head-to-head-index")) {
   runHeadToHeadIndexIncrementalCli().catch((error) => {
     writeHeadToHeadIndexStatus({
       ok: false,

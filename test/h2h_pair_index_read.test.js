@@ -116,3 +116,91 @@ test("missing pair and missing shard return empty results without prefix false h
   const missingIndex = { pairShardsDir: path.join(root, "missing"), pairShardCache: new Map() };
   assert.deepEqual(Array.from((await helpers.context.getHeadToHeadIndexedPairs(missingIndex, new Set(["absent"]))).get("absent")), []);
 });
+
+test("pair-index H2H round labels use fresh per-category event context without archive reads", async () => {
+  const source = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
+  const functionSource = (name, text) => {
+    const offset = text.indexOf(`function ${name}(`);
+    assert.notEqual(offset, -1, `${name} exists`);
+    const start = text.lastIndexOf("\n", offset) + 1;
+    return text.slice(start, text.indexOf("\n}", offset) + 2);
+  };
+
+  const archiveReads = [];
+  const translations = require("../translations.ja.json");
+  const rules = require("../rules.json");
+  const { buildJaRoundContext, translateRoundJaForMatch } = require("../extract_individual_matches");
+  const allEventMatches = [
+    ...["round_of_64", "round_of_32", "round_of_16", "quarterfinal", "semifinal", "final"]
+      .map((roundKey) => ({ categoryName: " Men Singles ", roundKey })),
+    ...["round_of_32", "round_of_16", "quarterfinal", "semifinal", "final"]
+      .map((roundKey) => ({ categoryName: "Women Singles", roundKey })),
+  ];
+  const indexedMatches = [
+    { categoryName: " Men Singles ", roundKey: "round_of_32", roundLabel: "Round of 32" },
+    { categoryName: "Women Singles", roundKey: "round_of_32", roundLabel: "Round of 32" },
+    { categoryName: "Men Singles", roundKey: "round_of_16", roundLabel: "Round of 16" },
+  ];
+  const indexedEntry = (match) => ({
+    event: { event: "event-1", name: "Test Open" },
+    match: {
+      ...match,
+      competitors: [{ name: "Player A" }, { name: "Player B" }],
+      overallScore: "3-0",
+    },
+  });
+  let roundIndexData = null;
+
+  const context = vm.createContext({
+    getParsedPlayerRecordArchive: (file) => archiveReads.push(file),
+    getParsedHeadToHeadArchive: (file) => archiveReads.push(file),
+    TRANSLATIONS_PATH: "translations",
+    RULES_PATH: "rules",
+    readTranslations: () => translations,
+    readRules: () => rules,
+    getHeadToHeadRoundIndex: () => roundIndexData,
+    getHeadToHeadEventFileSignature: (file) => file.signature,
+    getHeadToHeadIndexPlayerKeys: (_index, needles) => new Set(needles),
+    getHeadToHeadPairKey: (a, b) => [a, b].sort().join("|"),
+    getHeadToHeadIndexedPairs: async () => new Map([["A|B", indexedMatches.map(indexedEntry)]]),
+    findPlayerCompetitorIndex: (_match, needles) => needles.includes("A") ? 0 : 1,
+    getWinnerIndexForRecord: () => 0,
+    buildHeadToHeadMatchLine: () => "Player A 3-0 Player B",
+    dedupeHeadToHeadEvents: (events) => events,
+    countHeadToHeadWins: () => ({ aWins: 0, bWins: 0 }),
+    translateRoundJaForMatch,
+    buildJaRoundContext,
+  });
+  vm.runInContext(functionSource("getHeadToHeadCategoryKey", source), context);
+  vm.runInContext(functionSource("buildHeadToHeadRoundContexts", source), context);
+  vm.runInContext(functionSource("pushHeadToHeadMatch", source), context);
+  vm.runInContext(functionSource("collectHeadToHeadMatchesFromPairIndex", source), context);
+  const expectedContexts = context.buildHeadToHeadRoundContexts(allEventMatches);
+  const expectedLabels = indexedMatches.map((match) => translateRoundJaForMatch(
+    match, translations, rules, expectedContexts[match.categoryName.trim()],
+  ));
+
+  const indexedEventFiles = new Map([["event-1", { signature: "fresh-signature" }]]);
+  roundIndexData = { "event-1": {
+    signature: "fresh-signature",
+    categories: context.buildHeadToHeadRoundContexts(allEventMatches),
+  } };
+  const fresh = await context.collectHeadToHeadMatchesFromPairIndex(
+    {}, ["A"], ["B"], indexedEventFiles, "revision-1",
+  );
+  assert.deepEqual(Array.from(fresh.events[0].matches, (match) => match.roundLabel), expectedLabels);
+  assert.equal(fresh.events[0].matches[0].roundLabel, "2回戦",
+    "R32 in a 64-draw context matches the main formatter");
+  assert.equal(fresh.events[0].matches[1].roundLabel, "1回戦",
+    "R32 in a 32-draw context matches the main formatter");
+  assert.deepEqual(archiveReads, [], "pair lookup uses the cached round index, not event archives");
+
+  roundIndexData = { "event-1": {
+    signature: "old-signature", categories: context.buildHeadToHeadRoundContexts(allEventMatches),
+  } };
+  const stale = await context.collectHeadToHeadMatchesFromPairIndex(
+    {}, ["A"], ["B"], indexedEventFiles, "revision-2",
+  );
+  assert.equal(stale.events[0].matches[0].roundLabel, "Round of 32",
+    "stale numbered-round metadata falls back to the literal round label");
+});

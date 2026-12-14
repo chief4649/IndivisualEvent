@@ -6517,6 +6517,7 @@ module.exports = {
   resolveEventId,
   shouldUseZennihonArchive,
   translateRoundJa,
+  translateRoundJaForMatch,
   updateWttArchiveIndexEntry,
   writeWttArchive,
   writeWttArchiveIfNotSmaller,

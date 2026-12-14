@@ -143,7 +143,7 @@ test("H2H retains a source-verified unknown result without assigning either play
   const end = source.indexOf("\nasync function collectHeadToHeadMatches(", start);
   const context = vm.createContext({
     getWinnerIndexForRecord: () => null,
-    translateRoundJa: (_key, label) => label,
+    translateRoundJaForMatch: ({ roundLabel }) => roundLabel,
     buildHeadToHeadMatchLine: () => "GIONIS　　KORBEL",
   });
   vm.runInContext(source.slice(start, end), context);
