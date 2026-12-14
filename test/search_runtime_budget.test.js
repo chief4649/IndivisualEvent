@@ -68,15 +68,15 @@ test("bounded candidate hash matches the persisted canonical hash", () => {
 });
 
 test("valid complete career index avoids opening all candidate shards and retains stale events", async () => {
-  const context = loadHelpers(["getPlayerRecordIndexedCandidateSnapshot"], {
-    getPlayerRecordCandidateIndex: async () => ({
+  const context = loadHelpers(["selectPlayerRecordIndexedCandidateSnapshot"], {
+    readPlayerRecordCandidateIndexFromDisk: async () => ({
       generatedAt: "current", coverageFallbackEventIds: ["changed"],
     }),
     getPlayerRecordIndexedEventIds: () => new Set(["candidate"]),
     getPlayerRecordShardedEventIds: () => assert.fail("the verified complete index is sufficient"),
   });
   const files = ["candidate", "changed", "not this player"].map(eventId => ({eventId}));
-  const result = await context.getPlayerRecordIndexedCandidateSnapshot(files, [{phrase: "a player"}], "signature");
+  const result = await context.selectPlayerRecordIndexedCandidateSnapshot(files, [{phrase: "a player"}], "signature");
   assert.deepEqual(result.snapshot.map(file => file.eventId), ["candidate", "changed"]);
   assert.equal(result.source, "candidate-events+stale-source-fallback");
 });
@@ -146,4 +146,44 @@ test("publishing a delta reloads the H2H index even when archived files did not 
   assert.equal((await context.getHeadToHeadPersistentIndex("same", "v1")).index.read, 1);
   assert.equal((await context.getHeadToHeadPersistentIndex("same", "v1")).index.read, 1);
   assert.equal((await context.getHeadToHeadPersistentIndex("same", "v2")).index.read, 2);
+});
+
+test("H2H reads a bounded batch of deltas and does not retain the career alias map", async () => {
+  const ids = ["1", "2", "3", "4", "5", "TTE5", "7"];
+  const manifest = {
+    version: 1, eventIds: ids, pairRecordIndex: true, pairRecordIndexVersion: 1,
+    eventSignatures: Object.fromEntries(ids.map(id => [id, "current"])),
+  };
+  let active = 0;
+  let maxActive = 0;
+  const context = loadHelpers(["mergeHeadToHeadIdMap", "applyHeadToHeadDeltaOverlay"], {
+    path,
+    HEAD_TO_HEAD_QUERY_ONLY: true,
+    HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH: "/fixture/manifest.json",
+    HEAD_TO_HEAD_DELTA_INDEX_DIR: "/fixture/delta",
+    HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR: "/fixture/delta/pairs",
+    HEAD_TO_HEAD_DELTA_INDEX_VERSION: 1,
+    HEAD_TO_HEAD_PAIR_INDEX_VERSION: 1,
+    compareNumericText: new Intl.Collator("en", {numeric: true}).compare,
+    fs: {promises: {readFile: async file => {
+      if (path.basename(file) === "manifest.json") return JSON.stringify(manifest);
+      const eventId = path.basename(file, ".json");
+      maxActive = Math.max(++active, maxActive);
+      await new Promise(resolve => setImmediate(resolve));
+      active -= 1;
+      return Buffer.from(JSON.stringify({
+        version: 1, eventId, signature: eventId === "7" ? "old" : "current",
+        players: {player: [eventId]}, pairs: {"player|opponent": [eventId]},
+        recordAliases: {player: "unused"}, playerRecordMatchShardDir: "/unused",
+        pairRecordIndex: true, pairRecordIndexVersion: 1,
+      }));
+    }}},
+  });
+  const state = {index: {players: {}, pairs: {}, recordAliases: {}}};
+  await context.applyHeadToHeadDeltaOverlay(state);
+  assert.equal(maxActive, 3);
+  assert.deepEqual(Array.from(state.index.pairDeltaEventIds), ids.slice(0, -1));
+  assert.deepEqual(state.index.recordAliases, {});
+  assert.equal(state.index.playerRecordMatchShardEventDirs, undefined);
+  assert.equal(state.eventSignatures["7"], undefined);
 });

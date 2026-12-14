@@ -4483,6 +4483,7 @@ function comparePlayerSearchResult(left, right) {
 }
 
 const playerRecordResultCache = new Map();
+const playerRecordCandidateSelectionCache = new Map();
 const playerRecordCandidateShardCache = new Map();
 const playerRecordCandidateShardValidationCache = new Map();
 const legacyPlayerRecordShardCache = new Map();
@@ -4508,6 +4509,8 @@ const headToHeadQueryJobStore = createHeadToHeadQueryJobStore({
 });
 const headToHeadPlayerKeyMatchCaches = new WeakMap();
 const HEAD_TO_HEAD_LIVE_REFRESH_ENABLED = process.env.HEAD_TO_HEAD_LIVE_REFRESH_ENABLED === "1";
+const HEAD_TO_HEAD_QUERY_ONLY = process.argv.includes("--head-to-head-query-worker") ||
+  process.argv.includes("--head-to-head-query");
 const HEAD_TO_HEAD_MAX_STALE_DELTA_EVENTS = Number(process.env.HEAD_TO_HEAD_MAX_STALE_DELTA_EVENTS || 24);
 const HEAD_TO_HEAD_BACKGROUND_RECONCILE_MAX_EVENTS = Number(
   process.env.HEAD_TO_HEAD_BACKGROUND_RECONCILE_MAX_EVENTS || 2,
@@ -4997,10 +5000,11 @@ function getHeadToHeadQueryWorker() {
   });
   child.stdin.on("error", (error) => resetHeadToHeadQueryWorker(worker, error));
   child.on("error", (error) => resetHeadToHeadQueryWorker(worker, error));
-  child.on("close", (code) => {
-    resetHeadToHeadQueryWorker(worker, new Error(
-      `H2H query process exited with code ${code}${worker.stderr ? `: ${worker.stderr.trim()}` : ""}`,
-    ));
+  child.on("close", (code, signal) => {
+    if (headToHeadQueryWorker === worker) {
+      console.error("[h2h-query-worker] exited", { code, signal, stderr: worker.stderr.trim() });
+      resetHeadToHeadQueryWorker(worker, new Error("直接対戦の処理を中断しました。時間をおいて再検索してください。"));
+    }
   });
   return worker;
 }
@@ -5148,6 +5152,7 @@ function setPlayerRecordResultCacheValue(key, value) {
 
 function clearPlayerRecordResultCache() {
   playerRecordResultCache.clear();
+  playerRecordCandidateSelectionCache.clear();
   legacyPlayerRecordShardCache.clear();
 }
 
@@ -7289,10 +7294,10 @@ function getPlayerRecordIndexedEventIds(candidateIndex, textNeedles) {
   return eventIds.size > 0 ? eventIds : null;
 }
 
-async function getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature) {
+async function selectPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature) {
   // The complete map is verified by the same manifest as the shards. One
   // bounded read avoids opening every shard merely to verify its shared hash.
-  const candidateIndex = await getPlayerRecordCandidateIndex(snapshot, signature);
+  const candidateIndex = await readPlayerRecordCandidateIndexFromDisk(signature, snapshot);
   if (candidateIndex) {
     const eventIds = getPlayerRecordIndexedEventIds(candidateIndex, textNeedles);
     const coverageFallbackEventIds = candidateIndex.coverageFallbackEventIds || [];
@@ -7317,6 +7322,27 @@ async function getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, si
           : "candidate-shards",
       }
     : null;
+}
+
+async function getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature) {
+  if (process.env.PLAYER_RECORD_CANDIDATE_INDEX_DISABLED === "1") return null;
+  const revision = [
+    PLAYER_RECORD_CANDIDATE_INDEX_PATH,
+    PLAYER_RECORD_CANDIDATE_INDEX_MANIFEST_PATH,
+    BUNDLED_PLAYER_RECORD_CANDIDATE_INDEX_MANIFEST_PATH,
+  ].map(getPathStatToken).join("|");
+  const names = [...new Set(textNeedles.map(({ phrase }) => phrase))].sort();
+  const key = JSON.stringify([signature, revision, names]);
+  const cached = playerRecordCandidateSelectionCache.get(key);
+  if (cached && Date.now() - cached.builtAt < PLAYER_RECORD_RESULT_CACHE_TTL_MS) return cached.result;
+
+  // Retain the small set of candidate files, not the decoded all-player map.
+  // The recent page and the full career view share this selection.
+  const result = await selectPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature);
+  if (result) {
+    setBoundedMapValue(playerRecordCandidateSelectionCache, key, { result, builtAt: Date.now() }, PLAYER_RECORD_RESULT_CACHE_MAX);
+  }
+  return result;
 }
 
 async function getPlayerRecordGrepCandidatePaths(snapshot, textNeedles) {
@@ -8318,6 +8344,11 @@ async function readHeadToHeadPersistentIndexFromDisk(signature) {
         continue;
       }
       const hasPairPostings = playerIndex.pairs && typeof playerIndex.pairs === "object" && !Array.isArray(playerIndex.pairs);
+      if (HEAD_TO_HEAD_QUERY_ONLY) {
+        // The H2H worker never serves career shards or their alias map.
+        delete playerIndex.records;
+        delete playerIndex.recordAliases;
+      }
       const indexState = {
         signature: manifest.signature || null,
         currentSignature: signature,
@@ -8395,43 +8426,37 @@ async function applyHeadToHeadDeltaOverlay(indexState) {
   const pairEvents = [];
   const hasPairs = manifest.pairRecordIndex === true &&
     manifest.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION;
-  const isDirectory = async (dir) => {
+  // Overlap a few disk reads, but do not hold several decoded index graphs
+  // alongside the large base index in the worker's 128 MiB heap.
+  const batchSize = 3;
+  const readEvent = (eventId) => fs.promises.readFile(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`)).catch(() => null);
+  const mergeEvent = (eventId, bytes) => {
+    if (!bytes) return;
     try {
-      return (await fs.promises.stat(dir)).isDirectory();
-    } catch {
-      return false;
-    }
-  };
-  const readEvent = async (eventId) => {
-    try {
-      const delta = JSON.parse(await fs.promises.readFile(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`), "utf8"));
+      const delta = JSON.parse(bytes);
       const signature = manifest.eventSignatures?.[eventId];
       if (delta.version !== HEAD_TO_HEAD_DELTA_INDEX_VERSION || String(delta.eventId) !== eventId ||
-          (signature && delta.signature !== signature)) return null;
-      const pairDir = hasPairs && delta.pairRecordIndex === true &&
-        delta.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
-        delta.pairs && typeof delta.pairs === "object" && !Array.isArray(delta.pairs) &&
-        await isDirectory(path.join(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR, eventId));
-      return { eventId, delta, signature: signature || delta.signature, pairDir };
-    } catch {
-      return null;
-    }
-  };
-  const batchSize = 8;
-  for (let start = 0; start < overlayEventIds.length; start += batchSize) {
-    const batch = await Promise.all(overlayEventIds.slice(start, start + batchSize).map(readEvent));
-    for (const entry of batch) {
-      if (!entry) continue;
-      const { eventId, delta, signature, pairDir } = entry;
+          (signature && delta.signature !== signature)) return;
       mergeHeadToHeadIdMap(indexState.index.players, delta.players);
       mergeHeadToHeadIdMap(indexState.index.pairs, delta.pairs);
-      Object.assign(indexState.index.recordAliases, delta.recordAliases || {});
-      loadedSignatures[eventId] = signature;
-      if (pairDir) pairEvents.push(eventId);
-      if (delta.playerRecordMatchShardDir) {
-        playerRecordShardEventDirs.push({ eventId, dir: delta.playerRecordMatchShardDir });
+      loadedSignatures[eventId] = signature || delta.signature;
+      if (hasPairs && delta.pairRecordIndex === true &&
+          delta.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
+          delta.pairs && typeof delta.pairs === "object" && !Array.isArray(delta.pairs)) pairEvents.push(eventId);
+      if (!HEAD_TO_HEAD_QUERY_ONLY) {
+        Object.assign(indexState.index.recordAliases, delta.recordAliases || {});
+        if (delta.playerRecordMatchShardDir) {
+          playerRecordShardEventDirs.push({ eventId, dir: delta.playerRecordMatchShardDir });
+        }
       }
+    } catch {
+      // A missing or unreadable delta is covered by the source fallback.
     }
+  };
+  for (let start = 0; start < overlayEventIds.length; start += batchSize) {
+    const ids = overlayEventIds.slice(start, start + batchSize);
+    const batch = await Promise.all(ids.map(readEvent));
+    ids.forEach((eventId, position) => mergeEvent(eventId, batch[position]));
   }
   const eventIds = new Set((indexState.eventIds || []).map(String));
   Object.keys(loadedSignatures).forEach((eventId) => eventIds.add(eventId));
@@ -10424,6 +10449,7 @@ async function handlePlayerRecordsApi(requestUrl, response) {
       elapsedMs: Date.now() - requestStartedAt,
       candidateMs: searchResult.cacheHit ? 0 : searchResult.candidateMs,
       recordMs: searchResult.cacheHit ? 0 : searchResult.recordMs,
+      heapUsedMb: Math.round(process.memoryUsage().heapUsed / (1024 * 1024)),
       cacheHit: Boolean(searchResult.cacheHit),
       candidateEvents: searchResult.candidateEvents || 0,
       indexedEvents: searchResult.indexedEvents || 0,
