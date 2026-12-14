@@ -36,6 +36,7 @@ test("prunes expired records but retains in-flight jobs", () => {
     const activeId = "b".repeat(32);
     store.write({ id: staleId, status: "complete", createdAt: new Date(0).toISOString() });
     store.write({ id: activeId, status: "processing", createdAt: new Date(9000).toISOString() });
+    assert.equal(store.read(staleId), null);
     store.prune();
 
     assert.equal(store.read(staleId), null);

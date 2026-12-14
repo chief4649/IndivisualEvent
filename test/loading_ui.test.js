@@ -133,25 +133,44 @@ test("candidate search failures remove their spinners", async () => {
   }
 });
 
-test("H2H deduplicates requests and releases the button even if preparation fails", async () => {
+test("H2H starts without a health preflight, deduplicates and releases the button", async () => {
   const {get, context, run} = setup();
   get("head-to-head-player-a").value = "A";
   get("head-to-head-player-b").value = "B";
   for (const fails of [false, true]) {
     const pending = deferred();
     let starts = 0;
-    context.waitForHeadToHeadQueryWorkerReady = () => { starts += 1; return pending.promise; };
-    context.requestHeadToHeadData = async () => ({events: [], summary: {}});
+    context.fetch = () => assert.fail("no preflight request should be sent");
+    context.requestHeadToHeadData = () => { starts += 1; return pending.promise; };
     const result = run("loadHeadToHead()");
     assert.equal(get("head-to-head-run").disabled, true);
     await run("loadHeadToHead()");
     assert.equal(starts, 1);
-    if (fails) pending.reject(new Error("preparation failure"));
-    else pending.resolve();
-    if (fails) await assert.rejects(result, /preparation failure/);
+    if (fails) pending.reject(new Error("worker failure"));
+    else pending.resolve({events: [], summary: {}});
+    if (fails) await assert.rejects(result, /worker failure/);
     else await result;
     assert.equal(get("head-to-head-run").disabled, false);
     assert.notEqual(get("head-to-head-results").getAttribute("aria-busy"), "true");
     assert.ok(get("head-to-head-results").children.every(child => !child.className.includes("is-loading")));
   }
+});
+
+test("new career search cancels the previous request and renders only the new results", async () => {
+  const {get, context, run} = setup();
+  let previousSignal;
+  context.fetchWithTimeout = (url, {signal}) => {
+    if (!previousSignal) {
+      previousSignal = signal;
+      return new Promise((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), {once: true}));
+    }
+    assert.equal(previousSignal.aborted, true);
+    return Promise.resolve({ok: true, status: 200});
+  };
+  context.readJsonResponse = async () => ({events: [{eventName: "New Result", matches: []}]});
+  const first = run('loadPlayerRecords({name: "Older Player"})');
+  await run('loadPlayerRecords({name: "Newer Player"})');
+  await first;
+  assert.match(get("player-records").children[0].children[0].textContent, /New Result/);
+  assert.notEqual(get("player-records").getAttribute("aria-busy"), "true");
 });

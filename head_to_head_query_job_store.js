@@ -20,7 +20,8 @@ function createHeadToHeadQueryJobStore(options = {}) {
     if (!target) return null;
     try {
       const record = JSON.parse(fs.readFileSync(target, "utf8"));
-      return record?.id === id ? record : null;
+      const createdAt = Date.parse(String(record?.createdAt || ""));
+      return record?.id === id && Number.isFinite(createdAt) && now() - createdAt < ttlMs ? record : null;
     } catch {
       return null;
     }
@@ -39,32 +40,27 @@ function createHeadToHeadQueryJobStore(options = {}) {
     let entries;
     try {
       entries = fs.readdirSync(directory, { withFileTypes: true })
-        .filter((entry) => entry.isFile() && entry.name.endsWith(".json"))
-        .map((entry) => ({
-          name: entry.name,
-          record: read(entry.name.slice(0, -5)),
-        }));
+        .filter((entry) => entry.isFile() && entry.name.endsWith(".json") && JOB_ID_PATTERN.test(entry.name.slice(0, -5)))
+        .map(({ name }) => {
+          const record = read(name.slice(0, -5));
+          return { name, createdAt: record ? Date.parse(record.createdAt) : null, status: record?.status };
+        });
     } catch {
       return;
     }
 
-    const currentTime = now();
-    entries.forEach(({ name, record }) => {
-      const createdAt = Date.parse(String(record?.createdAt || ""));
-      if (!record || !Number.isFinite(createdAt) || currentTime - createdAt >= ttlMs) {
+    entries.forEach(({ name, createdAt }) => {
+      if (createdAt === null) {
         fs.rmSync(path.join(directory, name), { force: true });
       }
     });
 
-    entries = entries.filter(({ record }) => {
-      const createdAt = Date.parse(String(record?.createdAt || ""));
-      return record && Number.isFinite(createdAt) && currentTime - createdAt < ttlMs;
-    });
+    entries = entries.filter(({ createdAt }) => createdAt !== null);
     if (entries.length <= maxJobs) return;
 
     entries
-      .filter(({ record }) => record.status !== "processing")
-      .sort((left, right) => Date.parse(left.record.createdAt) - Date.parse(right.record.createdAt))
+      .filter(({ status }) => status !== "processing")
+      .sort((left, right) => left.createdAt - right.createdAt)
       .slice(0, entries.length - maxJobs)
       .forEach(({ name }) => fs.rmSync(path.join(directory, name), { force: true }));
   }

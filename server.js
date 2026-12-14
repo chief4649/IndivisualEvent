@@ -30,6 +30,7 @@ const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerified
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
 const { createMirrorSource } = require("./local_mirror");
 const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
+const compareNumericText = new Intl.Collator("en", { numeric: true }).compare;
 
 const {
   DEFAULT_CACHE_DIR,
@@ -662,9 +663,8 @@ function runHeavyApi(task, response) {
       })
       .finally(() => {
         heavyApiActiveCount = Math.max(heavyApiActiveCount - 1, 0);
-        const next = heavyApiQueue.shift();
-        if (next) {
-          setImmediate(next);
+        while (heavyApiActiveCount < HEAVY_API_MAX_CONCURRENT && heavyApiQueue.length > 0) {
+          heavyApiQueue.shift()();
         }
       });
   };
@@ -4485,13 +4485,11 @@ function comparePlayerSearchResult(left, right) {
 const playerRecordResultCache = new Map();
 const playerRecordCandidateShardCache = new Map();
 const playerRecordCandidateShardValidationCache = new Map();
-const playerRecordEventIndexCache = new Map();
-let playerRecordEventIndexCacheBytes = 0;
 const legacyPlayerRecordShardCache = new Map();
 const PLAYER_RECORD_RESULT_CACHE_MAX = 10;
+const PLAYER_RECORD_RESULT_CACHE_MAX_MATCHES = 5_000;
 const PLAYER_RECORD_RESULT_CACHE_TTL_MS = Number(process.env.PLAYER_RECORD_RESULT_CACHE_TTL_MS || 60_000);
-const PLAYER_RECORD_EVENT_INDEX_CACHE_MAX_BYTES = 8 * 1024 * 1024;
-const PLAYER_RECORD_EVENT_INDEX_CACHE_MAX_FILE_BYTES = 2 * 1024 * 1024;
+const PLAYER_RECORD_EVENT_READ_BATCH_SIZE = 3;
 const headToHeadResultCache = new Map();
 const HEAD_TO_HEAD_RESULT_CACHE_MAX = Number(process.env.HEAD_TO_HEAD_RESULT_CACHE_MAX || 20);
 const HEAD_TO_HEAD_RESULT_CACHE_TTL_MS = Number(process.env.HEAD_TO_HEAD_RESULT_CACHE_TTL_MS || 60_000);
@@ -4502,6 +4500,7 @@ const HEAD_TO_HEAD_QUERY_JOB_MAX = Number(
   process.env.HEAD_TO_HEAD_QUERY_JOB_MAX || 64,
 );
 const headToHeadQueryJobs = new Map();
+let lastHeadToHeadJobDiskPruneAt = 0;
 const headToHeadQueryJobStore = createHeadToHeadQueryJobStore({
   directory: path.join(CACHE_DIR, "head-to-head-query-jobs"),
   ttlMs: HEAD_TO_HEAD_QUERY_JOB_TTL_MS,
@@ -4902,13 +4901,15 @@ function spawnDerivedIndexProcess(args, label) {
   });
 }
 
-function resetHeadToHeadQueryWorker(error = new Error("H2H query worker exited")) {
-  const worker = headToHeadQueryWorker;
-  headToHeadQueryWorkerReady = false;
-  if (!worker) {
+function resetHeadToHeadQueryWorker(worker, error) {
+  if (headToHeadQueryWorker !== worker) {
     return;
   }
   headToHeadQueryWorker = null;
+  headToHeadQueryWorkerReady = false;
+  if (!worker.child.killed && worker.child.exitCode === null && worker.child.signalCode === null) {
+    worker.child.kill();
+  }
   for (const pending of worker.pending.values()) {
     clearTimeout(pending.timer);
     pending.reject(error);
@@ -4939,7 +4940,7 @@ function getHeadToHeadQueryWorker() {
   try {
     // Keep Render's health endpoint and lightweight API work responsive while
     // the long-running H2H worker scans its persistent index.
-    process.setPriority(child.pid, 19);
+    process.setPriority(child.pid, 5);
   } catch {
     // Priority changes are not available on every local/host environment.
   }
@@ -4951,11 +4952,12 @@ function getHeadToHeadQueryWorker() {
   };
   headToHeadQueryWorker = worker;
   headToHeadQueryWorkerReady = false;
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     worker.stdout += String(chunk || "");
     if (worker.stdout.length > 20 * 1024 * 1024) {
-      child.kill();
-      resetHeadToHeadQueryWorker(new Error("H2H query result exceeded the response limit"));
+      resetHeadToHeadQueryWorker(worker, new Error("H2H query result exceeded the response limit"));
       return;
     }
     const lines = worker.stdout.split(/\r?\n/);
@@ -4967,7 +4969,7 @@ function getHeadToHeadQueryWorker() {
         try {
           payload = JSON.parse(line.slice(HEAD_TO_HEAD_QUERY_RESULT_PREFIX.length));
         } catch (error) {
-          resetHeadToHeadQueryWorker(new Error(`Invalid H2H query result: ${error.message}`));
+          resetHeadToHeadQueryWorker(worker, new Error(`Invalid H2H query result: ${error.message}`));
           return;
         }
         const requestId = String(payload?.requestId || "");
@@ -4986,40 +4988,45 @@ function getHeadToHeadQueryWorker() {
   });
   child.stderr.on("data", (chunk) => {
     worker.stderr += String(chunk || "");
-    if (worker.stderr.includes("[h2h-query-worker] ready")) {
+    if (headToHeadQueryWorker === worker && worker.stderr.includes("[h2h-query-worker] ready")) {
       headToHeadQueryWorkerReady = true;
     }
     if (worker.stderr.length > 4000) {
       worker.stderr = worker.stderr.slice(-4000);
     }
   });
-  child.on("error", (error) => resetHeadToHeadQueryWorker(error));
+  child.stdin.on("error", (error) => resetHeadToHeadQueryWorker(worker, error));
+  child.on("error", (error) => resetHeadToHeadQueryWorker(worker, error));
   child.on("close", (code) => {
-    resetHeadToHeadQueryWorker(new Error(
+    resetHeadToHeadQueryWorker(worker, new Error(
       `H2H query process exited with code ${code}${worker.stderr ? `: ${worker.stderr.trim()}` : ""}`,
     ));
   });
   return worker;
 }
 
+function checkHeadToHeadQueryCapacity() {
+  if (headToHeadQueryWorker?.pending.size) {
+    const error = new Error("別の直接対戦を検索中です。少し待ってからお試しください。");
+    error.statusCode = 503;
+    throw error;
+  }
+}
+
 function spawnHeadToHeadQueryProcess(query, timeoutMs = HEAD_TO_HEAD_QUERY_TIMEOUT_MS) {
+  checkHeadToHeadQueryCapacity();
   const worker = getHeadToHeadQueryWorker();
   const requestId = `${Date.now()}-${++headToHeadQueryRequestId}`;
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
-      worker.pending.delete(requestId);
-      worker.child.kill();
-      resetHeadToHeadQueryWorker(new Error("H2H query timed out. Please retry shortly."));
-      reject(new Error("H2H query timed out. Please retry shortly."));
+      resetHeadToHeadQueryWorker(worker, new Error("H2H query timed out. Please retry shortly."));
     }, timeoutMs);
     worker.pending.set(requestId, { resolve, reject, timer });
     worker.child.stdin.write(JSON.stringify({ requestId, ...query }) + "\n", (error) => {
       if (!error) {
         return;
       }
-      clearTimeout(timer);
-      worker.pending.delete(requestId);
-      reject(error);
+      resetHeadToHeadQueryWorker(worker, error);
     });
   });
 }
@@ -5123,12 +5130,18 @@ function getPlayerRecordCacheSignature(snapshot) {
 }
 
 function setPlayerRecordResultCacheValue(key, value) {
-  if (playerRecordResultCache.has(key)) {
-    playerRecordResultCache.delete(key);
+  playerRecordResultCache.delete(key);
+  const now = Date.now();
+  for (const [cachedKey, cached] of playerRecordResultCache) {
+    if (now - cached.builtAt >= PLAYER_RECORD_RESULT_CACHE_TTL_MS) playerRecordResultCache.delete(cachedKey);
   }
   playerRecordResultCache.set(key, value);
-  while (playerRecordResultCache.size > PLAYER_RECORD_RESULT_CACHE_MAX) {
+  const countMatches = (result) => result.events.reduce((sum, event) => sum + event.matches.length, 0);
+  let totalMatches = 0;
+  for (const result of playerRecordResultCache.values()) totalMatches += countMatches(result);
+  while (playerRecordResultCache.size > PLAYER_RECORD_RESULT_CACHE_MAX || totalMatches > PLAYER_RECORD_RESULT_CACHE_MAX_MATCHES) {
     const oldestKey = playerRecordResultCache.keys().next().value;
+    totalMatches -= countMatches(playerRecordResultCache.get(oldestKey));
     playerRecordResultCache.delete(oldestKey);
   }
 }
@@ -5607,6 +5620,8 @@ function getNameTranslationCandidates(value) {
 }
 
 const playerTranslationLookupCache = new WeakMap();
+const playerOrgCodeLookupCache = new WeakMap();
+const playerOrgOverrideLookupCache = new WeakMap();
 
 function normalizePlayerTranslationKey(value) {
   return String(value || "").trim().replace(/\s+/g, " ").toLocaleLowerCase("en-US");
@@ -5621,17 +5636,26 @@ function getPlayerOrgOverrideOrgCandidates(orgCode, translations) {
   const values = new Set([raw, raw.toUpperCase()]);
   const normalizedRaw = normalizePlayerTranslationKey(raw.replace(/,/g, " "));
 
-  Object.entries(translations?.teams || {}).forEach(([code, translated]) => {
-    if (!code) {
-      return;
+  const teams = translations?.teams;
+  if (teams && typeof teams === "object") {
+    let codesByLabel = playerOrgCodeLookupCache.get(teams);
+    if (!codesByLabel) {
+      codesByLabel = new Map();
+      for (const [code, translated] of Object.entries(teams)) {
+        if (!code) continue;
+        for (const label of new Set([normalizePlayerTranslationKey(code), normalizePlayerTranslationKey(translated)])) {
+          const codes = codesByLabel.get(label) || [];
+          codes.push(code);
+          codesByLabel.set(label, codes);
+        }
+      }
+      playerOrgCodeLookupCache.set(teams, codesByLabel);
     }
-    const normalizedCode = normalizePlayerTranslationKey(code);
-    const normalizedTranslated = normalizePlayerTranslationKey(translated);
-    if (normalizedCode === normalizedRaw || normalizedTranslated === normalizedRaw) {
+    for (const code of codesByLabel.get(normalizedRaw) || []) {
       values.add(code);
-      values.add(String(code).toUpperCase());
+      values.add(code.toUpperCase());
     }
-  });
+  }
 
   const aliases = {
     "china": "CHN",
@@ -5695,21 +5719,27 @@ function translatePlayerWithOrg(value, orgCode, translations) {
     return translatePlayer(value, translations);
   }
 
+  let lookup = playerOrgOverrideLookupCache.get(overrides);
+  if (!lookup) {
+    lookup = new Map();
+    for (const [key, label] of Object.entries(overrides)) {
+      const [name, org] = key.split("|");
+      const normalizedKey = `${normalizePlayerTranslationKey(name)}|${String(org || "").toUpperCase()}`;
+      if (!lookup.has(normalizedKey)) lookup.set(normalizedKey, label);
+    }
+    playerOrgOverrideLookupCache.set(overrides, lookup);
+  }
   const orgCandidates = getPlayerOrgOverrideOrgCandidates(rawOrg, translations);
   for (const candidate of getNameTranslationCandidates(value)) {
+    const normalizedName = normalizePlayerTranslationKey(candidate);
     for (const org of orgCandidates) {
       const exactKey = `${candidate}|${org}`;
       if (overrides[exactKey]) {
         return overrides[exactKey];
       }
-      const normalizedKey = `${normalizePlayerTranslationKey(candidate)}|${String(org).toUpperCase()}`;
-      const matched = Object.entries(overrides).find(([key]) => {
-        const [namePart, orgPart] = String(key).split("|");
-        return normalizePlayerTranslationKey(namePart) === normalizePlayerTranslationKey(candidate) &&
-          String(orgPart || "").toUpperCase() === String(org).toUpperCase();
-      });
-      if (matched && matched[1]) {
-        return matched[1];
+      const normalizedKey = `${normalizedName}|${org.toUpperCase()}`;
+      if (lookup.get(normalizedKey)) {
+        return lookup.get(normalizedKey);
       }
       if (overrides[normalizedKey]) {
         return overrides[normalizedKey];
@@ -6033,7 +6063,7 @@ function comparePlayerRecordEvents(left, right) {
   if (!leftDate && rightDate) {
     return 1;
   }
-  return String(right?.event || "").localeCompare(String(left?.event || ""), "en", { numeric: true });
+  return compareNumericText(String(right?.event || ""), String(left?.event || ""));
 }
 
 function readTextFile(filePath) {
@@ -6141,7 +6171,7 @@ function getParsedPlayerRecordArchive(file, existingText = null) {
 }
 
 function buildPlayerRecordTextNeedles(...names) {
-  const normalizedValues = names.flatMap(buildPlayerNameSearchValues)
+  const normalizedValues = [...new Set(names.flatMap(buildPlayerNameSearchValues))]
     .filter((value) => /^[a-z0-9 ]+$/.test(value))
     .map((value) => {
       const tokens = value.split(/\s+/).filter(Boolean);
@@ -6250,7 +6280,7 @@ function readPlayerRecordCandidateShard(shardsDir, shardName) {
     const shard = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
     playerRecordCandidateShardCache.delete(cacheKey);
     playerRecordCandidateShardCache.set(cacheKey, { signature, shard });
-    while (playerRecordCandidateShardCache.size > 12) {
+    while (playerRecordCandidateShardCache.size > 4) {
       playerRecordCandidateShardCache.delete(playerRecordCandidateShardCache.keys().next().value);
     }
     return shard;
@@ -6307,7 +6337,26 @@ function preferCurrentPlayerRecordCandidateManifests(manifests) {
   return current.length > 0 ? current : manifests;
 }
 
-function isPlayerRecordCandidateShardSetValid(manifest) {
+function hashPlayerRecordCandidateIndex(index) {
+  // Preserve JSON.stringify's numeric-property ordering without building a
+  // second copy of the complete index or one large serialized string.
+  const numeric = [];
+  const names = [];
+  for (const key of Object.keys(index)) {
+    (String(key >>> 0) === key && key !== "4294967295" ? numeric : names).push(key);
+  }
+  const hash = crypto.createHash("sha256").update("{");
+  let first = true;
+  for (const key of [...numeric, ...names.sort()]) {
+    const ids = [...new Set((Array.isArray(index[key]) ? index[key] : []).map(String))].sort(compareNumericText);
+    if (!first) hash.update(",");
+    hash.update(JSON.stringify(key)).update(":").update(JSON.stringify(ids));
+    first = false;
+  }
+  return hash.update("}").digest("hex");
+}
+
+async function isPlayerRecordCandidateShardSetValid(manifest) {
   if (!manifest?.sharded || !manifest.shardsSha256 || !manifest.shardsDir) {
     return false;
   }
@@ -6322,23 +6371,18 @@ function isPlayerRecordCandidateShardSetValid(manifest) {
     }
 
     const merged = {};
-    const shardNames = fs.readdirSync(manifest.shardsDir)
+    const shardNames = (await fs.promises.readdir(manifest.shardsDir))
       .filter((fileName) => /^(?:[a-z0-9]|_)\.json$/i.test(fileName));
     if (shardNames.length !== Number(manifest.shardCount)) {
       return false;
     }
-    shardNames.forEach((shardName) => {
-      const shard = JSON.parse(fs.readFileSync(path.join(manifest.shardsDir, shardName), "utf8"));
+    for (const shardName of shardNames) {
+      const shard = JSON.parse(await fs.promises.readFile(path.join(manifest.shardsDir, shardName), "utf8"));
       if (shard && typeof shard === "object" && !Array.isArray(shard)) {
         Object.assign(merged, shard);
       }
-    });
-    const normalized = {};
-    Object.keys(merged).sort().forEach((key) => {
-      normalized[key] = [...new Set((Array.isArray(merged[key]) ? merged[key] : []).map(String))]
-        .sort((left, right) => left.localeCompare(right, "en", { numeric: true }));
-    });
-    const hash = crypto.createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+    }
+    const hash = hashPlayerRecordCandidateIndex(merged);
     const valid = hash === manifest.shardsSha256
       && (!manifest.indexSha256 || hash === manifest.indexSha256);
     playerRecordCandidateShardValidationCache.delete(cacheKey);
@@ -6356,14 +6400,15 @@ function readPlayerRecordCandidateManifest(signature) {
   return getPlayerRecordCandidateManifestLocations(signature)[0] || null;
 }
 
-function getPlayerRecordShardedEventIds(signature, textNeedles, snapshot = getWttRecordFileSnapshot()) {
+async function getPlayerRecordShardedEventIds(signature, textNeedles, snapshot = getWttRecordFileSnapshot()) {
   if (!Array.isArray(textNeedles) || textNeedles.length === 0) {
     return null;
   }
-  const manifests = preferCurrentPlayerRecordCandidateManifests(
-    getPlayerRecordCandidateManifestLocations(signature, snapshot)
-      .filter(isPlayerRecordCandidateShardSetValid),
-  );
+  const validManifests = [];
+  for (const manifest of getPlayerRecordCandidateManifestLocations(signature, snapshot)) {
+    if (await isPlayerRecordCandidateShardSetValid(manifest)) validManifests.push(manifest);
+  }
+  const manifests = preferCurrentPlayerRecordCandidateManifests(validManifests);
   if (manifests.length === 0) {
     return null;
   }
@@ -6418,12 +6463,12 @@ function getPlayerRecordShardedEventIds(signature, textNeedles, snapshot = getWt
     });
   }
 
-  return eventIds.size > 0 ? {
+  return {
     eventIds,
     generatedAt: manifests.map((manifest) => manifest.generatedAt).filter(Boolean).sort().pop() || null,
     playerKeyCount,
     coverageFallbackEventCount: staleSourceEventIds.size,
-  } : null;
+  };
 }
 
 function setPlayerRecordCandidateIndexState(indexState) {
@@ -6623,58 +6668,46 @@ function mergePlayerRecordEventIndexes(indexes) {
   return [...validIndexes].sort(comparePlayerRecordEventIndexQuality).pop();
 }
 
-function readPlayerRecordEventIndex(eventId, file = null) {
+async function readPlayerRecordEventIndex(eventId, file = null, signal) {
   const runtimePath = getPlayerRecordEventIndexPath(eventId, PLAYER_RECORD_EVENT_INDEX_DIR);
   const bundledPath = getPlayerRecordEventIndexPath(eventId, BUNDLED_PLAYER_RECORD_EVENT_INDEX_DIR);
   const candidates = String(file?.sourceLabel || "").startsWith("bundled")
     ? [bundledPath, runtimePath]
     : [runtimePath, bundledPath];
 
-  for (const filePath of candidates) {
+  for (const filePath of new Set(candidates)) {
+    signal?.throwIfAborted();
     try {
-      const stat = fs.statSync(filePath);
-      const signature = `${stat.size}:${Math.trunc(stat.mtimeMs)}:${stat.ino}`;
-      const cached = playerRecordEventIndexCache.get(filePath);
-      if (cached?.signature === signature && isPlayerRecordEventIndexForFile(cached.index, file)) {
-        playerRecordEventIndexCache.delete(filePath);
-        playerRecordEventIndexCache.set(filePath, cached);
-        return cached.index;
-      }
-
-      const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+      const parsed = JSON.parse(await fs.promises.readFile(filePath, { encoding: "utf8", signal }));
       if (
         parsed?.version === PLAYER_RECORD_EVENT_INDEX_VERSION &&
         parsed?.players &&
         typeof parsed.players === "object" &&
         isPlayerRecordEventIndexForFile(parsed, file)
       ) {
-        if (stat.size <= PLAYER_RECORD_EVENT_INDEX_CACHE_MAX_FILE_BYTES) {
-          const previous = playerRecordEventIndexCache.get(filePath);
-          if (previous) {
-            playerRecordEventIndexCacheBytes -= previous.size;
-            playerRecordEventIndexCache.delete(filePath);
-          }
-          playerRecordEventIndexCache.set(filePath, { signature, size: stat.size, index: parsed });
-          playerRecordEventIndexCacheBytes += stat.size;
-          while (
-            playerRecordEventIndexCache.size > 1 &&
-            playerRecordEventIndexCacheBytes > PLAYER_RECORD_EVENT_INDEX_CACHE_MAX_BYTES
-          ) {
-            const [oldestPath, oldest] = playerRecordEventIndexCache.entries().next().value;
-            playerRecordEventIndexCache.delete(oldestPath);
-            playerRecordEventIndexCacheBytes -= oldest.size;
-          }
-        }
         // Both locations represent the same source archive. Once the index
         // beside the selected runtime/bundled source is current, reading the
         // duplicate copy only doubles persistent-disk I/O on every search.
         return parsed;
       }
     } catch {
+      signal?.throwIfAborted();
       // Try the next event index location.
     }
   }
   return null;
+}
+
+async function* readPlayerRecordEventIndexBatches(files, signal) {
+  for (let start = 0; start < files.length; start += PLAYER_RECORD_EVENT_READ_BATCH_SIZE) {
+    signal?.throwIfAborted();
+    const batch = await Promise.all(files.slice(start, start + PLAYER_RECORD_EVENT_READ_BATCH_SIZE)
+      .map(async (entry) => ({ ...entry, index: await readPlayerRecordEventIndex(entry.file.eventId, entry.file, signal) })));
+    for (const entry of batch) {
+      signal?.throwIfAborted();
+      yield entry;
+    }
+  }
 }
 
 function buildPlayerRecordEventIndexForFile(file, deps = null) {
@@ -6851,15 +6884,9 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
   const startedAt = Date.now();
 
   let filePosition = 0;
-  for (const { file, meta } of files) {
-    if (filePosition % 4 === 0) {
-      await yieldToEventLoop();
-    }
+  for await (const { file, meta, index } of readPlayerRecordEventIndexBatches(files, options.signal)) {
+    options.signal?.throwIfAborted();
     filePosition += 1;
-    if (eventsById.size >= eventLimit) {
-      break;
-    }
-    const index = readPlayerRecordEventIndex(file.eventId, file);
     if (!index) {
       missingIndexedEvents += 1;
       missingIndexedFiles.push(file);
@@ -6889,8 +6916,9 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
       }
       let entryPosition = 0;
       for (const entry of indexedMatches) {
-        if (entryPosition % 100 === 0) {
+        if (entryPosition > 0 && entryPosition % 100 === 0) {
           await yieldToEventLoop();
+          options.signal?.throwIfAborted();
         }
         entryPosition += 1;
         if (isDuplicatePlayerRecordIndexEntryId(entry, seenIndexEntryIds)) {
@@ -6908,10 +6936,10 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
           if (isVerifiedUnplayedTeamSlot(match, unplayedSlots)) continue;
         }
         scannedMatches += 1;
-        const displayMatch = { ...materializePlayerRecordMatch(match, translations), _sourceRecord: match.record };
-        if (excludeDoubles && isPlayerRecordDoublesMatch(displayMatch)) {
+        if (excludeDoubles && isPlayerRecordDoublesMatch(match)) {
           continue;
         }
+        const displayMatch = { ...materializePlayerRecordMatch(match, translations), _sourceRecord: match.record };
         const matchId = getPlayerRecordIndexMatchId(displayMatch);
         if (seen.has(matchId)) {
           continue;
@@ -6947,7 +6975,7 @@ async function collectPlayerRecordEventsFromEventIndex(snapshot, needles, option
     }
 
     const collectedMatchCount = [...eventsById.values()].reduce((sum, event) => sum + (event.matches?.length || 0), 0);
-    if (collectedMatchCount >= matchLimit) {
+    if (eventsById.size >= eventLimit || collectedMatchCount >= matchLimit) {
       break;
     }
     if (filePosition % 10 === 0 || filePosition === files.length) {
@@ -7254,7 +7282,7 @@ function getPlayerRecordIndexedEventIds(candidateIndex, textNeedles) {
 }
 
 async function getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature) {
-  const shardedCandidate = getPlayerRecordShardedEventIds(signature, textNeedles, snapshot);
+  const shardedCandidate = await getPlayerRecordShardedEventIds(signature, textNeedles, snapshot);
   if (shardedCandidate?.eventIds?.size > 0) {
     return {
       snapshot: snapshot.filter((file) => shardedCandidate.eventIds.has(String(file.eventId))),
@@ -7272,7 +7300,13 @@ async function getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, si
   const eventIds = getPlayerRecordIndexedEventIds(candidateIndex, textNeedles);
   const coverageFallbackEventIds = candidateIndex?.coverageFallbackEventIds || [];
   if (!eventIds && coverageFallbackEventIds.length === 0) {
-    return null;
+    return candidateIndex || shardedCandidate
+      ? {
+          snapshot: [],
+          generatedAt: candidateIndex?.generatedAt || shardedCandidate?.generatedAt,
+          source: candidateIndex ? "candidate-events" : "candidate-shards",
+        }
+      : null;
   }
   const completeEventIds = new Set([...(eventIds || []), ...coverageFallbackEventIds.map(String)]);
   return {
@@ -7441,32 +7475,6 @@ function runGrepFileCandidates(files, token) {
   })();
 }
 
-async function getPlayerRecordCandidateSnapshot(snapshot, textNeedles, signature) {
-  if (!Array.isArray(snapshot) || snapshot.length === 0 || !Array.isArray(textNeedles) || textNeedles.length === 0) {
-    return {
-      snapshot: [],
-      source: "candidate-index-miss",
-      generatedAt: null,
-    };
-  }
-
-  const indexedCandidate = await getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature);
-  if (indexedCandidate) {
-    return {
-      snapshot: indexedCandidate.snapshot,
-      source: indexedCandidate.source || "candidate-index",
-      generatedAt: indexedCandidate.generatedAt,
-    };
-  }
-
-  return {
-    snapshot: [],
-    source: "candidate-index-miss",
-    generatedAt: null,
-  };
-}
-
-
 function getPlayerRecordCategorySortValue(categoryName) {
   const text = String(categoryName || "")
     .replace(/['’]/g, "")
@@ -7520,7 +7528,7 @@ function comparePlayerRecordMatches(left, right) {
   if (roundCompare !== 0) {
     return roundCompare;
   }
-  return String(left?.documentCode || "").localeCompare(String(right?.documentCode || ""), "en", { numeric: true });
+  return compareNumericText(String(left?.documentCode || ""), String(right?.documentCode || ""));
 }
 
 function getPlayerRecordRoundSortValue(match) {
@@ -8082,7 +8090,7 @@ async function getPlayerRecordSearchResult(name, translatedName, needles, option
   const orgFilterKey = orgFilter
     ? `${orgFilter.normalizedTranslatedName}:${[...orgFilter.orgs].sort().join(",")}`
     : "none";
-  const cacheKey = `${signature}::${needles.join("|")}::org=${orgFilterKey}::events=${eventLimit || "all"}::matches=${matchLimit || "all"}::excludeDoubles=${excludeDoubles}`;
+  const cacheKey = `${signature}::${[...new Set(needles)].sort().join("|")}::org=${orgFilterKey}::events=${eventLimit || "all"}::matches=${matchLimit || "all"}::excludeDoubles=${excludeDoubles}`;
   const cached = playerRecordResultCache.get(cacheKey);
   if (cached && Date.now() - cached.builtAt < PLAYER_RECORD_RESULT_CACHE_TTL_MS) {
     return {
@@ -8091,113 +8099,28 @@ async function getPlayerRecordSearchResult(name, translatedName, needles, option
     };
   }
 
+  const candidateStartedAt = Date.now();
   const textNeedles = buildPlayerRecordTextNeedles(...needles);
-
-  // Prefer the compact per-player match shards. They contain the same
-  // normalized match records as the event indexes, but avoid parsing hundreds
-  // of large event JSON files for every search. Only events absent from this
-  // index are parsed through the bounded fallback below.
-  // Player records have their own event-record index. Do not load the much
-  // larger H2H index here: doing so makes an otherwise bounded record query
-  // compete with H2H data loading and can stall the small Render instance.
-  const persistentIndex = null;
-  if (persistentIndex?.index?.playerRecordMatchShardsDir) {
-      const indexed = await collectPlayerRecordEventsFromShardIndex(persistentIndex, needles);
-      if (indexed) {
-        const indexedEventIds = new Set((indexed.events || []).map((event) => String(event.event || "")));
-        const candidateSnapshot = await getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature);
-        const fallbackSnapshot = candidateSnapshot?.snapshot || snapshot;
-        const missingFiles = fallbackSnapshot.filter((file) => {
-          const eventId = String(file.eventId);
-          return !indexedEventIds.has(eventId);
-        });
-        // A missing/incomplete index must never turn one request into a
-        // whole-archive parse. Large repairs belong to the background index
-        // job; keep the request path bounded for Render's small instance.
-        const fallback = missingFiles.length > 0 && missingFiles.length <= 20
-          ? await collectPlayerRecordEventsWithMissingIndexFallback(
-          missingFiles,
-          needles,
-          textNeedles,
-          { ...options, eventLimit, matchLimit, orgFilter, excludeDoubles },
-        )
-        : { events: [], parsedEvents: 0, scannedMatches: 0 };
-      const collected = mergePlayerRecordCollectedResults(
-        filterIndexedPlayerRecordEventsByOrgFilter(indexed, orgFilter, readTranslations(TRANSLATIONS_PATH)),
-        fallback,
-      );
-      const missingIndexFiles = Array.isArray(collected.missingIndexedFiles) ? collected.missingIndexedFiles : [];
-      if (missingIndexFiles.length > 0) {
-        const queuedIndexBuilds = schedulePlayerRecordEventIndexBuilds(missingIndexFiles);
-        return {
-          indexPending: true,
-          missingIndexEventCount: missingIndexFiles.length,
-          queuedIndexBuilds,
-        };
-      }
-      const result = {
-        signature,
-        builtAt: Date.now(),
-        eventIndexSource: "player-record-match-shards",
-        candidateIndexSource: "head-to-head-player-record-shards+missing-event-fallback",
-        candidateIndexGeneratedAt: persistentIndex.generatedAt,
-        eventIndexGeneratedAt: null,
-        scannedEvents: snapshot.length,
-        candidateEvents: indexed.events.length + missingFiles.length,
-        playerKeyCount: indexed.playerKeyCount || 0,
-        deltaEvents: missingFiles.length,
-        ...collected,
-      };
-      setPlayerRecordResultCacheValue(cacheKey, result);
-      return { ...result, cacheHit: false };
-    }
+  const candidate = textNeedles.length
+    ? await getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature)
+    : null;
+  const candidateMs = Date.now() - candidateStartedAt;
+  options.signal?.throwIfAborted();
+  if (!candidate && textNeedles.length > 0 && snapshot.length > 0) {
+    const error = new Error("戦績の検索索引を読み込めません。少し待ってから再検索してください。");
+    error.statusCode = 503;
+    throw error;
   }
-
-  const indexedCandidate = await getPlayerRecordIndexedCandidateSnapshot(snapshot, textNeedles, signature);
-  if (indexedCandidate) {
-    const collected = await collectPlayerRecordEventsWithMissingIndexFallback(
-      indexedCandidate.snapshot,
-      needles,
-      textNeedles,
-      { eventLimit, matchLimit, orgFilter, excludeDoubles },
-    );
-    const missingIndexFiles = Array.isArray(collected.missingIndexedFiles) ? collected.missingIndexedFiles : [];
-    if (missingIndexFiles.length > 0) {
-      const queuedIndexBuilds = schedulePlayerRecordEventIndexBuilds(missingIndexFiles);
-      return {
-        indexPending: true,
-        missingIndexEventCount: missingIndexFiles.length,
-        queuedIndexBuilds,
-      };
-    }
-    const result = {
-      signature,
-      builtAt: Date.now(),
-      eventIndexSource: "player-record-event-index",
-      candidateIndexSource: indexedCandidate.source || "candidate-index",
-      candidateIndexGeneratedAt: indexedCandidate.generatedAt,
-      eventIndexGeneratedAt: null,
-      scannedEvents: snapshot.length,
-      candidateEvents: indexedCandidate.snapshot.length,
-      playerKeyCount: indexedCandidate.playerKeyCount || 0,
-      deltaEvents: 0,
-      ...collected,
-    };
-    setPlayerRecordResultCacheValue(cacheKey, result);
-    return {
-      ...result,
-      cacheHit: false,
-    };
-  }
-
-  const candidateResult = await getPlayerRecordCandidateSnapshot(snapshot, textNeedles, signature);
-  const candidateSnapshot = candidateResult.snapshot;
+  const candidateSnapshot = candidate?.snapshot || [];
+  const recordStartedAt = Date.now();
   const collected = await collectPlayerRecordEventsWithMissingIndexFallback(
     candidateSnapshot,
     needles,
     textNeedles,
-    { eventLimit, matchLimit, orgFilter, excludeDoubles },
+    { eventLimit, matchLimit, orgFilter, excludeDoubles, signal: options.signal },
   );
+  const recordMs = Date.now() - recordStartedAt;
+  options.signal?.throwIfAborted();
   const missingIndexFiles = Array.isArray(collected.missingIndexedFiles) ? collected.missingIndexedFiles : [];
   if (missingIndexFiles.length > 0) {
     const queuedIndexBuilds = schedulePlayerRecordEventIndexBuilds(missingIndexFiles);
@@ -8211,12 +8134,13 @@ async function getPlayerRecordSearchResult(name, translatedName, needles, option
     signature,
     builtAt: Date.now(),
     eventIndexSource: "player-record-event-index",
-    candidateIndexSource: candidateResult.source,
-    candidateIndexGeneratedAt: candidateResult.generatedAt,
+    candidateIndexSource: candidate?.source || "candidate-index-miss",
+    candidateIndexGeneratedAt: candidate?.generatedAt || null,
     eventIndexGeneratedAt: null,
     scannedEvents: snapshot.length,
     candidateEvents: candidateSnapshot.length,
-    playerKeyCount: candidateResult.playerKeyCount || 0,
+    candidateMs,
+    recordMs,
     ...collected,
   };
   setPlayerRecordResultCacheValue(cacheKey, result);
@@ -8239,12 +8163,22 @@ function buildHeadToHeadMatchLine(match, translations) {
 const headToHeadPersistentIndexState = {
   signature: null,
   currentSignature: null,
+  diskRevision: null,
   generatedAt: null,
   stale: false,
   eventIds: [],
   eventSignatures: {},
   index: null,
 };
+let headToHeadQuerySnapshotRevision = null;
+
+function getHeadToHeadIndexRevision() {
+  return [
+    HEAD_TO_HEAD_INDEX_MANIFEST_PATH,
+    HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH,
+    BUNDLED_HEAD_TO_HEAD_INDEX_MANIFEST_PATH,
+  ].map(getPathStatToken).join("|");
+}
 
 function getHeadToHeadPersistentIndexSignature(snapshot) {
   const dataSignature = snapshot.map((file) => [
@@ -8382,6 +8316,7 @@ function readHeadToHeadPersistentIndexFromDisk(signature) {
       if (!playerIndex?.players || typeof playerIndex.players !== "object" || Array.isArray(playerIndex.players)) {
         continue;
       }
+      const hasPairPostings = playerIndex.pairs && typeof playerIndex.pairs === "object" && !Array.isArray(playerIndex.pairs);
       const indexState = {
         signature: manifest.signature || null,
         currentSignature: signature,
@@ -8396,9 +8331,7 @@ function readHeadToHeadPersistentIndexFromDisk(signature) {
           records: playerIndex.records && typeof playerIndex.records === "object" && !Array.isArray(playerIndex.records)
             ? playerIndex.records
             : {},
-          pairs: playerIndex.pairs && typeof playerIndex.pairs === "object" && !Array.isArray(playerIndex.pairs)
-            ? playerIndex.pairs
-            : {},
+          pairs: hasPairPostings ? playerIndex.pairs : {},
           recordAliases: playerIndex.recordAliases && typeof playerIndex.recordAliases === "object" && !Array.isArray(playerIndex.recordAliases)
             ? playerIndex.recordAliases
             : {},
@@ -8410,6 +8343,10 @@ function readHeadToHeadPersistentIndexFromDisk(signature) {
             manifest.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
             fs.existsSync(pairShardsDir)
             ? pairShardsDir
+            : null,
+          pairShardIndexVersion: hasPairPostings && manifest.pairRecordIndex &&
+            manifest.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION
+            ? HEAD_TO_HEAD_PAIR_INDEX_VERSION
             : null,
           pairShardEventIds: manifest.pairRecordIndex && Array.isArray(manifest.eventIds)
             ? manifest.eventIds.map(String)
@@ -8436,7 +8373,7 @@ function readHeadToHeadPersistentIndexFromDisk(signature) {
 function mergeHeadToHeadIdMap(target, source) {
   Object.entries(source || {}).forEach(([key, values]) => {
     const merged = new Set([...(target[key] || []), ...(Array.isArray(values) ? values : [])].map(String));
-    target[key] = [...merged].sort((left, right) => left.localeCompare(right, "en", { numeric: true }));
+    target[key] = [...merged].sort(compareNumericText);
   });
 }
 
@@ -8452,27 +8389,21 @@ function applyHeadToHeadDeltaOverlay(indexState) {
   }
 
   const overlayEventIds = Array.isArray(manifest.eventIds) ? manifest.eventIds.map(String) : [];
+  const playerRecordShardEventDirs = [];
+  const loadedSignatures = {};
+  const pairEvents = [];
   overlayEventIds.forEach((eventId) => {
     try {
       const delta = JSON.parse(fs.readFileSync(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`), "utf8"));
+      const signature = manifest.eventSignatures?.[eventId];
+      if (delta.version !== HEAD_TO_HEAD_DELTA_INDEX_VERSION || String(delta.eventId) !== eventId ||
+          (signature && delta.signature !== signature)) return;
       mergeHeadToHeadIdMap(indexState.index.players, delta.players);
       mergeHeadToHeadIdMap(indexState.index.pairs, delta.pairs);
       Object.assign(indexState.index.recordAliases, delta.recordAliases || {});
-    } catch {
-      // Ignore a partially written overlay file.
-    }
-  });
-  const eventIds = new Set((indexState.eventIds || []).map(String));
-  overlayEventIds.forEach((eventId) => eventIds.add(eventId));
-  indexState.eventIds = [...eventIds];
-  indexState.eventSignatures = {
-    ...(indexState.eventSignatures || {}),
-    ...(manifest.eventSignatures || {}),
-  };
-  const playerRecordShardEventDirs = [];
-  overlayEventIds.forEach((eventId) => {
-    try {
-      const delta = JSON.parse(fs.readFileSync(path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, `${eventId}.json`), "utf8"));
+      loadedSignatures[eventId] = signature || delta.signature;
+      if (delta.pairRecordIndex === true && delta.pairRecordIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION &&
+          delta.pairs && typeof delta.pairs === "object" && !Array.isArray(delta.pairs)) pairEvents.push(eventId);
       if (delta.playerRecordMatchShardDir && fs.existsSync(delta.playerRecordMatchShardDir)) {
         playerRecordShardEventDirs.push({ eventId, dir: delta.playerRecordMatchShardDir });
       }
@@ -8480,6 +8411,13 @@ function applyHeadToHeadDeltaOverlay(indexState) {
       // Ignore a partially written overlay file.
     }
   });
+  const eventIds = new Set((indexState.eventIds || []).map(String));
+  Object.keys(loadedSignatures).forEach((eventId) => eventIds.add(eventId));
+  indexState.eventIds = [...eventIds];
+  indexState.eventSignatures = {
+    ...(indexState.eventSignatures || {}),
+    ...loadedSignatures,
+  };
   if (playerRecordShardEventDirs.length > 0) {
     indexState.index.playerRecordMatchShardEventDirs = playerRecordShardEventDirs;
     indexState.index.playerRecordMatchShardDeltaEventIds = playerRecordShardEventDirs.map(({ eventId }) => eventId);
@@ -8490,7 +8428,7 @@ function applyHeadToHeadDeltaOverlay(indexState) {
     fs.existsSync(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR)
   ) {
     indexState.index.pairDeltaShardsDir = HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR;
-    indexState.index.pairDeltaEventIds = overlayEventIds.filter((eventId) =>
+    indexState.index.pairDeltaEventIds = pairEvents.filter((eventId) =>
       fs.existsSync(path.join(HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR, eventId)),
     );
   }
@@ -8508,17 +8446,21 @@ function setHeadToHeadPersistentIndexState(indexState) {
   headToHeadPersistentIndexState.index = indexState.index;
 }
 
-function getHeadToHeadPersistentIndex(signature) {
+function getHeadToHeadPersistentIndex(signature, diskRevision = getHeadToHeadIndexRevision()) {
   if (
     headToHeadPersistentIndexState.currentSignature === signature &&
+    headToHeadPersistentIndexState.diskRevision === diskRevision &&
     headToHeadPersistentIndexState.index
   ) {
     return headToHeadPersistentIndexState;
   }
 
+  // Release the old, large graph before loading a new revision in the worker.
+  headToHeadPersistentIndexState.index = null;
   const diskIndex = readHeadToHeadPersistentIndexFromDisk(signature);
   if (diskIndex) {
     setHeadToHeadPersistentIndexState(diskIndex);
+    headToHeadPersistentIndexState.diskRevision = diskRevision;
     return headToHeadPersistentIndexState;
   }
 
@@ -8621,53 +8563,82 @@ function createHeadToHeadPairShardWriter(baseDir) {
   };
 }
 
-function getHeadToHeadIndexedPairFromDir(index, dir, pairKey, cacheKey) {
-  if (!dir || !index?.pairShardCache || !pairKey) {
-    return [];
-  }
-  const shardName = getHeadToHeadPairShardName(pairKey);
-  const key = `${cacheKey || "base"}:${shardName}`;
-  if (!index.pairShardCache.has(key)) {
-    try {
-      const shardPath = path.join(dir, shardName);
-      const entries = fs.readFileSync(shardPath, "utf8")
-        .split(/\n/)
-        .filter(Boolean)
-        .flatMap((line) => {
-          try {
-            const parsed = JSON.parse(line);
-            return parsed?.pairKey ? [parsed] : [];
-          } catch {
-            return [];
-          }
-        });
-      index.pairShardCache.set(key, entries);
-    } catch {
-      index.pairShardCache.set(key, []);
+async function readHeadToHeadPairShardMatches(shardPath, pairKeys) {
+  const entriesByPair = new Map([...pairKeys].map((pairKey) => [pairKey, []]));
+  const prefixes = new Map([...pairKeys].map((pairKey) => [pairKey, `{"pairKey":${JSON.stringify(pairKey)},`]));
+  try {
+    const input = fs.createReadStream(shardPath, { encoding: "utf8" });
+    const lines = readline.createInterface({ input, crlfDelay: Infinity });
+    for await (const line of lines) {
+      for (const pairKey of pairKeys) {
+        if (!line.startsWith(prefixes.get(pairKey))) continue;
+        try { entriesByPair.get(pairKey).push(JSON.parse(line)); } catch { /* Ignore malformed matching records. */ }
+        break;
+      }
     }
-    while (index.pairShardCache.size > Math.max(1, HEAD_TO_HEAD_PAIR_SHARD_CACHE_MAX)) {
-      const oldestKey = index.pairShardCache.keys().next().value;
-      index.pairShardCache.delete(oldestKey);
-    }
+  } catch {
+    entriesByPair.forEach((entries, pairKey) => entriesByPair.set(pairKey, []));
   }
-  return (index.pairShardCache.get(key) || []).filter((entry) => entry.pairKey === pairKey);
+  return entriesByPair;
 }
 
-function getHeadToHeadIndexedPair(index, pairKey) {
-  const base = getHeadToHeadIndexedPairFromDir(index, index?.pairShardsDir, pairKey, "base");
-  const delta = (index?.pairDeltaEventIds || []).flatMap((eventId) =>
-    getHeadToHeadIndexedPairFromDir(
-      index,
-      path.join(index.pairDeltaShardsDir || "", String(eventId)),
-      pairKey,
-      `delta:${eventId}`,
-    ),
-  );
-  const replacedEventIds = new Set((index?.pairDeltaEventIds || []).map(String));
-  return [
-    ...base.filter((entry) => !replacedEventIds.has(String(entry?.event?.event || ""))),
-    ...delta,
-  ];
+async function getHeadToHeadIndexedPairs(index, pairKeys) {
+  const pairs = new Map([...pairKeys].map((pairKey) => [pairKey, { base: [], delta: [] }]));
+  const deltaKeysByEvent = new Map((index.pairDeltaEventIds || []).map((id) => [String(id), new Set()]));
+  const basePairKeys = new Set();
+  const authoritativePostings = index.pairShardIndexVersion === HEAD_TO_HEAD_PAIR_INDEX_VERSION;
+  for (const pairKey of pairKeys) {
+    if (authoritativePostings) {
+      const postings = index.pairs[pairKey];
+      for (const eventId of Array.isArray(postings) ? postings : []) {
+        const keys = deltaKeysByEvent.get(String(eventId));
+        if (keys) keys.add(pairKey);
+        else basePairKeys.add(pairKey);
+      }
+    } else {
+      basePairKeys.add(pairKey);
+      for (const keys of deltaKeysByEvent.values()) keys.add(pairKey);
+    }
+  }
+
+  const readSource = async (dir, sourcePairKeys, sourceType) => {
+    if (!dir || sourcePairKeys.size === 0) return;
+    const keysByShard = new Map();
+    for (const pairKey of sourcePairKeys) {
+      const shardName = getHeadToHeadPairShardName(pairKey);
+      const cacheKey = `${path.resolve(dir)}:${shardName}:${pairKey}`;
+      if (index.pairShardCache.has(cacheKey)) {
+        pairs.get(pairKey)[sourceType].push(...index.pairShardCache.get(cacheKey));
+        continue;
+      }
+      if (!keysByShard.has(shardName)) keysByShard.set(shardName, new Set());
+      keysByShard.get(shardName).add(pairKey);
+    }
+    for (const [shardName, neededPairKeys] of keysByShard) {
+      const found = await readHeadToHeadPairShardMatches(path.join(dir, shardName), neededPairKeys);
+      for (const [pairKey, entries] of found) {
+        const cacheKey = `${path.resolve(dir)}:${shardName}:${pairKey}`;
+        index.pairShardCache.set(cacheKey, entries);
+        pairs.get(pairKey)[sourceType].push(...entries);
+        while (index.pairShardCache.size > Math.max(1, HEAD_TO_HEAD_PAIR_SHARD_CACHE_MAX)) {
+          index.pairShardCache.delete(index.pairShardCache.keys().next().value);
+        }
+      }
+    }
+  };
+
+  await readSource(index.pairShardsDir, basePairKeys, "base");
+  for (const [eventId, keys] of deltaKeysByEvent) {
+    await readSource(path.join(index.pairDeltaShardsDir, eventId), keys, "delta");
+  }
+  for (const pairKey of pairKeys) {
+    const { base, delta } = pairs.get(pairKey);
+    pairs.set(pairKey, [
+      ...base.filter((entry) => !deltaKeysByEvent.has(String(entry?.event?.event || ""))),
+      ...delta,
+    ]);
+  }
+  return pairs;
 }
 
 function getPlayerRecordShardLines(index, key) {
@@ -8931,11 +8902,8 @@ function getHeadToHeadIndexPlayerKeys(index, needles) {
     headToHeadPlayerKeyMatchCaches.set(players, matchCache);
   }
   let playerKeys = null;
-  needles.forEach((needle) => {
-    const normalizedNeedle = normalizePlayerSearchText(needle);
-    if (!normalizedNeedle) {
-      return;
-    }
+  const normalizedNeedles = new Set(needles.map(normalizePlayerSearchText).filter(Boolean));
+  normalizedNeedles.forEach((normalizedNeedle) => {
     let matched = matchCache.get(normalizedNeedle);
     if (!matched) {
       matched = new Set();
@@ -8946,13 +8914,15 @@ function getHeadToHeadIndexPlayerKeys(index, needles) {
       });
       if (matched.size === 0) {
         playerKeys ||= Object.keys(players);
+        const token = normalizedNeedle.split(" ").reduce((longest, part) => part.length > longest.length ? part : longest, "");
         playerKeys.forEach((key) => {
-          if (playerRecordNameMatchesNeedle(key, normalizedNeedle)) {
+          if (key.includes(token) && playerRecordNameMatchesNeedle(key, normalizedNeedle)) {
             matched.add(key);
           }
         });
       }
       matchCache.set(normalizedNeedle, matched);
+      if (matchCache.size > 256) matchCache.delete(matchCache.keys().next().value);
     }
     matched.forEach((key) => keys.add(key));
   });
@@ -8994,6 +8964,7 @@ function getHeadToHeadCandidateEventIds(index, playerANeedles, playerBNeedles) {
   if (pairEventIds.size > 0) {
     return {
       eventIds: pairEventIds,
+      pairEventIds,
       liveEventIds: intersectionEventIds,
       playerAKeyCount: playerAKeys.size,
       playerBKeyCount: playerBKeys.size,
@@ -9691,30 +9662,31 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
     (snapshot || [])
       .filter((file) => {
         const eventId = String(file.eventId);
-        return pairDeltaEventIds.has(eventId) ||
-          isHeadToHeadPairIndexEventCurrent(
-            file,
-            index.pairShardEventSignatures?.[eventId],
-            indexState.generatedAt,
-          );
+        const signature = pairDeltaEventIds.has(eventId)
+          ? indexState.eventSignatures?.[eventId]
+          : index.pairShardEventSignatures?.[eventId];
+        return isHeadToHeadPairIndexEventCurrent(file, signature, indexState.generatedAt);
       })
       .map((file) => String(file.eventId)),
   );
   if (index.pairShardsDir && pairIndexEventIds.size > 0) {
-    const pairResult = collectHeadToHeadMatchesFromPairIndex(
+    const pairResult = await collectHeadToHeadMatchesFromPairIndex(
       index,
       playerANeedles,
       playerBNeedles,
       pairIndexEventIds,
     );
-    if (pairResult && pairIndexEventIds.size === currentEventIds.size) {
-      return pairResult;
-    }
     if (pairResult) {
       const candidate = getHeadToHeadCandidateEventIds(index, playerANeedles, playerBNeedles);
+      const found = new Set(pairResult.candidateEventIds);
       const candidateEventIds = new Set(
-        [...candidate.eventIds].filter((eventId) => !pairIndexEventIds.has(String(eventId))),
+        [...candidate.eventIds].filter((eventId) =>
+          !pairIndexEventIds.has(eventId) || (candidate.pairEventIds?.has(eventId) && !found.has(eventId))),
       );
+      const coversSnapshot = pairIndexEventIds.size === currentEventIds.size;
+      if (coversSnapshot && candidateEventIds.size === 0) {
+        return { ...pairResult, pairIndexCoversSnapshot: true };
+      }
       const candidateSnapshot = snapshot.filter((file) => candidateEventIds.has(String(file.eventId)));
       const collected = candidateSnapshot.length > 0
         ? await collectHeadToHeadMatches(candidateSnapshot, playerANeedles, playerBNeedles)
@@ -9731,7 +9703,7 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
       return {
         ...merged,
         pairIndexEventCount: pairIndexEventIds.size,
-        pairIndexCoversSnapshot: false,
+        pairIndexCoversSnapshot: coversSnapshot,
       };
     }
   }
@@ -9769,7 +9741,7 @@ async function collectHeadToHeadMatchesFromPersistentIndex(indexState, playerANe
   };
 }
 
-function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, playerBNeedles, allowedEventIds = null) {
+async function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, playerBNeedles, allowedEventIds = null) {
   const translations = readTranslations(TRANSLATIONS_PATH);
   const rules = readRules(RULES_PATH);
   const playerAKeys = getHeadToHeadIndexPlayerKeys(index, playerANeedles);
@@ -9791,8 +9763,9 @@ function collectHeadToHeadMatchesFromPairIndex(index, playerANeedles, playerBNee
   const eventsById = new Map();
   let scannedMatches = 0;
   let indexedRecords = 0;
+  const indexedPairs = await getHeadToHeadIndexedPairs(index, pairKeys);
   pairKeys.forEach((pairKey) => {
-    getHeadToHeadIndexedPair(index, pairKey).forEach((entry) => {
+    (indexedPairs.get(pairKey) || []).forEach((entry) => {
       if (allowedEventIds && !allowedEventIds.has(String(entry?.event?.event || ""))) {
         return;
       }
@@ -9888,11 +9861,17 @@ function mergeHeadToHeadCollectedResults(primary, extra) {
 }
 
 async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, playerBName, playerBTranslatedName, playerANeedles, playerBNeedles) {
+  const diskRevision = getHeadToHeadIndexRevision();
+  if (headToHeadQuerySnapshotRevision !== diskRevision) {
+    clearWttRecordSnapshotCache();
+    headToHeadQuerySnapshotRevision = diskRevision;
+  }
   const snapshot = getWttRecordFileSnapshot();
   const signature = getPlayerRecordCacheSignature(snapshot);
   const persistentIndexSignature = getHeadToHeadPersistentIndexSignature(snapshot);
   const cacheKey = [
     persistentIndexSignature,
+    diskRevision,
     playerAName,
     playerATranslatedName,
     playerBName,
@@ -9908,13 +9887,13 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
 
   const playerATextNeedles = buildPlayerRecordTextNeedles(...playerANeedles);
   const playerBTextNeedles = buildPlayerRecordTextNeedles(...playerBNeedles);
-  const persistentIndex = getHeadToHeadPersistentIndex(persistentIndexSignature);
+  const persistentIndex = getHeadToHeadPersistentIndex(persistentIndexSignature, diskRevision);
   if (persistentIndex) {
     let indexed = await collectHeadToHeadMatchesFromPersistentIndex(persistentIndex, playerANeedles, playerBNeedles, snapshot);
     if (indexed) {
       let deltaEventCount = 0;
       let liveEventCount = 0;
-      if (persistentIndex.stale && persistentIndex.eventIds.length > 0) {
+      if (!indexed.pairIndexCoversSnapshot && persistentIndex.stale && persistentIndex.eventIds.length > 0) {
         const indexedEventIds = new Set(persistentIndex.eventIds);
         const indexedEventSignatures = persistentIndex.eventSignatures || {};
         const hasIndexedEventSignatures = Object.keys(indexedEventSignatures).length > 0;
@@ -10050,14 +10029,13 @@ async function getHeadToHeadSearchResult(playerAName, playerATranslatedName, pla
 function pruneHeadToHeadQueryJobs() {
   const now = Date.now();
   const ttl = Math.max(1, HEAD_TO_HEAD_QUERY_JOB_TTL_MS);
-  headToHeadQueryJobStore.prune();
   for (const [jobId, job] of headToHeadQueryJobs.entries()) {
     const terminalAt = job.completedAt || 0;
     if (terminalAt && now - terminalAt >= ttl) {
       headToHeadQueryJobs.delete(jobId);
     }
   }
-  const maxJobs = Math.max(1, HEAD_TO_HEAD_QUERY_JOB_MAX);
+  const maxJobs = Math.min(8, Math.max(1, HEAD_TO_HEAD_QUERY_JOB_MAX));
   if (headToHeadQueryJobs.size <= maxJobs) {
     return;
   }
@@ -10071,23 +10049,43 @@ function pruneHeadToHeadQueryJobs() {
   }
 }
 
+function persistHeadToHeadQueryJob(record) {
+  try {
+    headToHeadQueryJobStore.write(record);
+  } catch (error) {
+    console.error("[head-to-head] failed to persist query job", error?.message || error);
+  }
+  if (Date.now() - lastHeadToHeadJobDiskPruneAt >= 60_000) {
+    lastHeadToHeadJobDiskPruneAt = Date.now();
+    setImmediate(() => {
+      try { headToHeadQueryJobStore.prune(); }
+      catch (error) { console.warn("[head-to-head] query job cleanup failed", error?.message || error); }
+    });
+  }
+}
+
 function startHeadToHeadQueryJob(
   query,
   timeoutMs = HEAD_TO_HEAD_ASYNC_QUERY_TIMEOUT_MS,
   jobId = crypto.randomBytes(16).toString("hex"),
 ) {
   pruneHeadToHeadQueryJobs();
+  const queryKey = JSON.stringify(query);
+  const existing = [...headToHeadQueryJobs.values()].find((job) => job.status === "processing" && job.queryKey === queryKey);
+  if (existing) return existing;
+  checkHeadToHeadQueryCapacity();
   const job = {
     id: jobId,
     status: "processing",
     createdAt: Date.now(),
     completedAt: null,
     query,
+    queryKey,
     searchResult: null,
     error: null,
   };
   headToHeadQueryJobs.set(jobId, job);
-  headToHeadQueryJobStore.write({
+  persistHeadToHeadQueryJob({
     id: jobId,
     status: job.status,
     createdAt: new Date(job.createdAt).toISOString(),
@@ -10098,36 +10096,35 @@ function startHeadToHeadQueryJob(
       job.status = "complete";
       job.searchResult = limitHeadToHeadSearchResult(searchResult, 200, 2000);
       job.completedAt = Date.now();
-      try {
-        headToHeadQueryJobStore.write({
-          id: job.id,
-          status: job.status,
-          createdAt: new Date(job.createdAt).toISOString(),
-          completedAt: new Date(job.completedAt).toISOString(),
-          query: job.query,
-          searchResult: job.searchResult,
-        });
-      } catch (error) {
-        console.error("[head-to-head] failed to persist completed query job", error?.message || error);
-      }
+      console.info("[head-to-head] complete", JSON.stringify({
+        elapsedMs: job.completedAt - job.createdAt,
+        cacheHit: Boolean(searchResult.cacheHit),
+        totalMatches: job.searchResult.totalMatches,
+        candidateIndexSource: searchResult.candidateIndexSource,
+        parsedEvents: searchResult.parsedEvents,
+      }));
+      persistHeadToHeadQueryJob({
+        id: job.id,
+        status: job.status,
+        createdAt: new Date(job.createdAt).toISOString(),
+        completedAt: new Date(job.completedAt).toISOString(),
+        query: job.query,
+        searchResult: job.searchResult,
+      });
       pruneHeadToHeadQueryJobs();
     })
     .catch((error) => {
       job.status = "failed";
       job.error = createFriendlyErrorMessage(error);
       job.completedAt = Date.now();
-      try {
-        headToHeadQueryJobStore.write({
-          id: job.id,
-          status: job.status,
-          createdAt: new Date(job.createdAt).toISOString(),
-          completedAt: new Date(job.completedAt).toISOString(),
-          query: job.query,
-          error: job.error,
-        });
-      } catch (persistError) {
-        console.error("[head-to-head] failed to persist failed query job", persistError?.message || persistError);
-      }
+      persistHeadToHeadQueryJob({
+        id: job.id,
+        status: job.status,
+        createdAt: new Date(job.createdAt).toISOString(),
+        completedAt: new Date(job.completedAt).toISOString(),
+        query: job.query,
+        error: job.error,
+      });
       pruneHeadToHeadQueryJobs();
     });
   return job;
@@ -10199,11 +10196,6 @@ function buildHeadToHeadApiPayload(query, searchResult, eventLimit, matchLimit) 
 
 async function handleHeadToHeadApi(requestUrl, response) {
   try {
-    // H2H must not wait for the remote dictionary on every request.
-    // Use the local snapshot now and refresh the shared copy in the background.
-    syncTranslationsFromSharedSource().catch((error) => {
-      console.warn("[head-to-head] background translations sync failed:", error?.message || error);
-    });
     const jobId = String(requestUrl.searchParams.get("job") || "").trim();
     const eventLimit = Math.min(Math.max(Number(requestUrl.searchParams.get("eventLimit") || 80) || 80, 1), 200);
     const matchLimit = Math.min(Math.max(Number(requestUrl.searchParams.get("matchLimit") || 500) || 500, 1), 2000);
@@ -10238,6 +10230,7 @@ async function handleHeadToHeadApi(requestUrl, response) {
       sendJson(response, 200, payload);
       return;
     }
+    refreshTranslationsInBackground("head-to-head");
     const playerAName = String(requestUrl.searchParams.get("playerA") || requestUrl.searchParams.get("nameA") || "").trim();
     const playerATranslatedName = String(requestUrl.searchParams.get("translatedA") || requestUrl.searchParams.get("translatedNameA") || "").trim();
     const playerBName = String(requestUrl.searchParams.get("playerB") || requestUrl.searchParams.get("nameB") || "").trim();
@@ -10287,16 +10280,20 @@ async function handleHeadToHeadApi(requestUrl, response) {
     // Parsing the index and a pair shard is synchronous and can otherwise
     // block Render's health checks on the small production instance.
     const searchResult = await spawnHeadToHeadQueryProcess(query);
-    sendJson(response, 200, buildHeadToHeadApiPayload(query, searchResult, eventLimit, matchLimit));
+    if (!response.destroyed) sendJson(response, 200, buildHeadToHeadApiPayload(query, searchResult, eventLimit, matchLimit));
   } catch (error) {
-    sendJson(response, 500, {
+    if (response.destroyed) return;
+    const busy = error.statusCode === 503;
+    sendJson(response, busy ? 503 : 500, {
       error: createFriendlyErrorMessage(error),
-    });
+    }, busy ? { "retry-after": "3" } : {});
   }
 }
 
 async function handlePlayerRecordsApi(requestUrl, response) {
   const requestStartedAt = Date.now();
+  const controller = new AbortController();
+  response.once("close", () => controller.abort());
   try {
     refreshTranslationsInBackground("player-records");
     const name = String(requestUrl.searchParams.get("name") || "").trim();
@@ -10335,6 +10332,7 @@ async function handlePlayerRecordsApi(requestUrl, response) {
       matchLimit: matchLimit + 1,
       orgFilter,
       excludeDoubles: true,
+      signal: controller.signal,
     });
     if (searchResult.indexPending) {
       sendJson(response, 202, {
@@ -10393,6 +10391,8 @@ async function handlePlayerRecordsApi(requestUrl, response) {
         missingIndexedEvents: searchResult.missingIndexedEvents || 0,
         scannedMatches: searchResult.scannedMatches,
         duplicateIndexEntriesSkipped: searchResult.duplicateIndexEntriesSkipped || 0,
+        candidateMs: searchResult.cacheHit ? 0 : searchResult.candidateMs,
+        recordMs: searchResult.cacheHit ? 0 : searchResult.recordMs,
         returnedEvents: limitedEvents.length,
         returnedMatches,
         truncated: truncatedByEventLimit || truncatedByMatchLimit,
@@ -10402,6 +10402,8 @@ async function handlePlayerRecordsApi(requestUrl, response) {
     });
     console.info("[player-records] complete", JSON.stringify({
       elapsedMs: Date.now() - requestStartedAt,
+      candidateMs: searchResult.cacheHit ? 0 : searchResult.candidateMs,
+      recordMs: searchResult.cacheHit ? 0 : searchResult.recordMs,
       cacheHit: Boolean(searchResult.cacheHit),
       candidateEvents: searchResult.candidateEvents || 0,
       indexedEvents: searchResult.indexedEvents || 0,
@@ -10416,11 +10418,12 @@ async function handlePlayerRecordsApi(requestUrl, response) {
       eventIndexSource: searchResult.eventIndexSource || "",
     }));
   } catch (error) {
+    if (controller.signal.aborted || response.destroyed) return;
     console.error("[player-records] failed", JSON.stringify({
       elapsedMs: Date.now() - requestStartedAt,
       error: error?.message || String(error),
     }));
-    sendJson(response, 500, {
+    sendJson(response, error.statusCode === 503 ? 503 : 500, {
       error: createFriendlyErrorMessage(error),
     });
   }
@@ -10728,7 +10731,9 @@ function startServer() {
       } else if (requestUrl.pathname === "/api/players/records") {
         runHeavyApi(() => handlePlayerRecordsApi(requestUrl, response), response);
       } else if (requestUrl.pathname === "/api/head-to-head") {
-        runHeavyApi(() => handleHeadToHeadApi(requestUrl, response), response);
+        // Dispatch is light; the separate worker admits only one active query.
+        // Job polling must never wait for the main archive-output queue.
+        handleHeadToHeadApi(requestUrl, response);
       } else {
         runHeavyApi(() => handleApi(requestUrl, response), response);
       }
@@ -11163,7 +11168,7 @@ async function runHeadToHeadQueryWorkerCli() {
       process.stdout.write(`${HEAD_TO_HEAD_QUERY_RESULT_PREFIX}${JSON.stringify({
         requestId: String(query.requestId || ""),
         ok: true,
-        searchResult,
+        searchResult: limitHeadToHeadSearchResult(searchResult, 200, 2000),
       })}\n`);
     } catch (error) {
       process.stdout.write(`${HEAD_TO_HEAD_QUERY_RESULT_PREFIX}${JSON.stringify({

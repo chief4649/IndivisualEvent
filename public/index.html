@@ -895,6 +895,7 @@
       let eventSearchRequestId = 0;
       let playerSearchRequestId = 0;
       let playerRecordsRequestId = 0;
+      let playerRecordsController = null;
       let headToHeadPlayerARequestId = 0;
       let headToHeadPlayerBRequestId = 0;
       const headToHeadPlayerSearchCache = new Map();
@@ -1366,6 +1367,9 @@
 
       async function loadPlayerRecords(item) {
         const requestId = ++playerRecordsRequestId;
+        playerRecordsController?.abort();
+        const controller = new AbortController();
+        playerRecordsController = controller;
         playerRecords.innerHTML = "";
         const loading = makeLoadingStatus("選手の戦績を読み込んでいます。");
         playerRecords.appendChild(loading);
@@ -1380,7 +1384,7 @@
         try {
           const deadline = Date.now() + 15 * 60 * 1000;
           while (Date.now() < deadline) {
-            const response = await fetchWithTimeout(`/api/players/records?${params.toString()}`, {}, 120000);
+            const response = await fetchWithTimeout(`/api/players/records?${params.toString()}`, { signal: controller.signal }, 120000);
             const data = await readJsonResponse(response, "戦績の読み込みに失敗しました。");
             if (requestId !== playerRecordsRequestId) return;
             if (response.status === 202 && data.code === "PLAYER_RECORD_INDEX_PENDING") {
@@ -1405,6 +1409,7 @@
           playerRecords.appendChild(empty);
           throw error;
         } finally {
+          if (playerRecordsController === controller) playerRecordsController = null;
           if (requestId === playerRecordsRequestId) setBusy(playerRecords, false);
         }
       }
@@ -1514,7 +1519,6 @@
           if (selectedHeadToHeadPlayerB?.translatedName && selectedHeadToHeadPlayerB.translatedName !== "未登録") {
             params.set("translatedB", selectedHeadToHeadPlayerB.translatedName);
           }
-          await waitForHeadToHeadQueryWorkerReady();
           let lastError = null;
           for (let attempt = 0; attempt < 2; attempt += 1) {
             try {
@@ -1527,7 +1531,7 @@
             } catch (error) {
               lastError = error;
               const message = String(error?.message || "");
-              const transient = message.includes("APIではなくHTML") || message.includes("通信がタイムアウト");
+              const transient = error?.status === 503 || message.includes("APIではなくHTML") || message.includes("通信がタイムアウト");
               if (attempt === 0 && transient) {
                 if (requestId === headToHeadRequestId) loading.textContent = "直接対戦の接続を再試行しています。";
                 await new Promise((resolve) => setTimeout(resolve, 3000));
@@ -1796,23 +1800,6 @@
         }
       }
 
-      async function waitForHeadToHeadQueryWorkerReady() {
-        const deadline = Date.now() + 110000;
-        while (Date.now() < deadline) {
-          try {
-            const response = await fetchWithTimeout("/api/health", {}, 5000);
-            const data = await readJsonResponse(response, "Head To Headの準備状態を確認できませんでした。");
-            const operations = data?.operations;
-            if (!Object.prototype.hasOwnProperty.call(operations || {}, "h2hQueryWorkerReady") || operations.h2hQueryWorkerReady) {
-              return;
-            }
-          } catch {
-            // The API request below remains the final fallback after the wait window.
-          }
-          await new Promise((resolve) => setTimeout(resolve, 5000));
-        }
-      }
-
       async function requestHeadToHeadData(params, onProgress = () => {}) {
         const startParams = new URLSearchParams(params);
         startParams.set("async", "1");
@@ -1820,7 +1807,9 @@
         const startData = await readJsonResponse(startResponse, "Head To Head の読み込みに失敗しました。");
         if (startResponse.status !== 202) {
           if (!startResponse.ok) {
-            throw new Error(startData.error || "Head To Head の読み込みに失敗しました。");
+            throw Object.assign(new Error(startData.error || "Head To Head の読み込みに失敗しました。"), {
+              status: startResponse.status,
+            });
           }
           return startData;
         }
@@ -1834,13 +1823,19 @@
           matchLimit: "500",
         });
         const deadline = Date.now() + 330000;
+        let pollDelay = 250;
         while (Date.now() < deadline) {
           onProgress("直接対戦を検索しています。完了まで少しお待ちください。");
-          await new Promise((resolve) => setTimeout(resolve, 2000));
+          await new Promise((resolve) => setTimeout(resolve, pollDelay));
+          pollDelay = Math.min(3000, pollDelay * 2);
           try {
             const response = await fetchWithTimeout(`/api/head-to-head?${jobParams.toString()}`, {}, 10000);
             const data = await readJsonResponse(response, "Head To Head の読み込みに失敗しました。");
             if (response.status === 202) {
+              continue;
+            }
+            if (response.status === 429 || response.status === 503) {
+              pollDelay = Math.max(pollDelay, 3000);
               continue;
             }
             if (!response.ok) {
