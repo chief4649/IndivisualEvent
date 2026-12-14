@@ -4505,9 +4505,15 @@ function readStoredWttCoverageMatches(eventId, options, { originalOnly = false, 
       wttArchiveIndexPath: options.wttArchiveIndexPath,
     }) : null);
   const matches = payload ? normalizeWttCoveragePayload(payload) : null;
+  // Older raw files can preserve the official match headers with all three
+  // detail fields empty. Those matches are present, but their results are not.
+  const headerOnlyCodes = originalOnly && Array.isArray(payload) ? payload.filter((row) => row && !row.matchType &&
+    [row.match_card, row.extended_info, row.messagePayload].every((field) => !field || Object.keys(field).length === 0))
+    .map((row) => normalizeWttDocumentCode(getRawWttDocumentCode(row)).toUpperCase()).filter(Boolean) : [];
   return {
     matches: originalOnly || !matches ? matches : supplementVerifiedWttResults(eventId, matches),
     skipped: false,
+    headerOnlyCodes,
   };
 }
 

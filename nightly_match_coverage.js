@@ -46,9 +46,17 @@ async function readHeadToHeadCoverageRows(directory, eventIds) {
   return rows;
 }
 
-function recordGaps(report, stage, expected, actual) {
+function recordGaps(report, stage, expected, actual, headerOnlyCodes = []) {
   if (!Array.isArray(expected) || !Array.isArray(actual)) return;
   const gaps = findMatchCoverageGaps(expected, actual);
+  if (headerOnlyCodes.length && gaps.length) {
+    const headers = new Set(headerOnlyCodes);
+    for (const gap of gaps) {
+      if (gap.reason === "missing_match" && (headers.has(gap.documentCode) || headers.has(gap.parentDocumentCode))) {
+        gap.reason = "missing_result_details";
+      }
+    }
+  }
   if (gaps.length) report.gaps.push({ stage, count: gaps.length, matches: gaps.slice(0, SAMPLE_LIMIT) });
 }
 
@@ -84,7 +92,7 @@ async function runNightlyMatchCoverage({ events, attempted = {}, delayMs = 0, fe
     }
     const report = { eventId: event.eventId, title: event.title, original: views.originalSource, gaps: [] };
     if (Array.isArray(views.original)) stats.originalCompared += 1;
-    recordGaps(report, "original", expected, views.original);
+    recordGaps(report, "original", expected, views.original, views.originalHeaderOnlyCodes);
     recordGaps(report, "record_output", expected, views.output);
     recordGaps(report, "player_records", views.playerRecordsExpected, views.playerRecords);
     if (views.h2hDirectory && views.h2hExpected.length) {

@@ -82,7 +82,7 @@ test("production audit CLI distinguishes independent official, stored original a
   fs.writeFileSync(path.join(dataDir, "wtt-date-index.json"), JSON.stringify({
     [eventId]: { eventName: "WTT Audit Fixture", startDate: "2025-03-11", endDate: "2025-03-16" },
   }));
-  const result = execFileSync(process.execPath, ["-e", `
+  const run = () => execFileSync(process.execPath, ["-e", `
     global.fetch = async (url) => {
       if (new URL(url).pathname.endsWith(${JSON.stringify(`/${eventId}/officialresult/officialresult.json`)})) {
         return new Response(${JSON.stringify(JSON.stringify([match(1), match(2)]))});
@@ -92,7 +92,7 @@ test("production audit CLI distinguishes independent official, stored original a
     process.argv.push("--audit-match-coverage", "--event", ${JSON.stringify(eventId)});
     require("./server");
   `], { cwd: path.resolve(__dirname, ".."), env: { ...process.env, DATA_DIR: dataDir }, encoding: "utf8", timeout: 10000 });
-  const lines = result.trim().split("\n");
+  const lines = run().trim().split("\n");
   assert.equal(lines.length, 1);
   assert.ok(lines[0].startsWith("[match-coverage] "));
   const report = JSON.parse(lines[0].slice("[match-coverage] ".length));
@@ -101,4 +101,15 @@ test("production audit CLI distinguishes independent official, stored original a
   assert.deepEqual(report.gaps.map(({ stage }) => stage), ["original", "record_output", "player_records", "head_to_head"]);
   assert.ok(report.gaps.every(({ count }) => count === 1));
   assert.equal(fs.readFileSync(rawPath, "utf8"), original, "the audit never repairs or replaces records");
+
+  const headerOnly = JSON.stringify([match(1), match(2)].map(({ documentCode }) => ({
+    documentCode, fullResults: "OFFICIAL", match_card: null, extended_info: null, messagePayload: null,
+  })));
+  fs.writeFileSync(rawPath, headerOnly);
+  fs.mkdirSync(path.join(dataDir, "wtt-records-slim"));
+  fs.writeFileSync(path.join(dataDir, "wtt-records-slim", `${eventId}.json`), JSON.stringify([match(1), match(2)]));
+  const headerReport = JSON.parse(run().trim().slice("[match-coverage] ".length));
+  assert.deepEqual(headerReport.gaps.map(({ stage, count }) => [stage, count]), [["original", 2]]);
+  assert.ok(headerReport.gaps[0].matches.every(({ reason }) => reason === "missing_result_details"));
+  assert.equal(fs.readFileSync(rawPath, "utf8"), headerOnly);
 });

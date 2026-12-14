@@ -11136,6 +11136,7 @@ async function runMatchCoverageAuditCli() {
       return {
         original,
         originalSource,
+        originalHeaderOnlyCodes: originalSource === "raw" ? stored.headerOnlyCodes : [],
         output: output.skipped ? null : buildMatchCoverageEntries(output.matches),
         playerRecordsExpected: getEligibleMatchCoverageEntries(officialMatches),
         playerRecords: playerIndex ? getIndexedPlayerMatchCoverageEntries(playerIndex)
