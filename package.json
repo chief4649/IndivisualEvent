@@ -38,5 +38,8 @@
     "verify:wtt": "node verify_wtt_alignment.js",
     "audit:integrity": "node audit_data_integrity.js",
     "docs:generate": "node scripts/docs/generate.js"
+  },
+  "dependencies": {
+    "stream-json": "3.8.0"
   }
 }

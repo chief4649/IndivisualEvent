@@ -19,11 +19,11 @@ function readInlineFunctions(...names) {
   }).join("\n");
 }
 
-test("initial URL query waits for categories and rounds without dropping filters or duplicating requests", async () => {
+test("explicit category deep link waits for categories and rounds before output", async () => {
   const fields = {
     source: { value: "wtt" },
     event: { value: "" },
-    category: { value: "" },
+    category: { value: "Men Singles" },
     gender: { value: "" },
     discipline: { value: "" },
   };
@@ -39,6 +39,7 @@ test("initial URL query waits for categories and rounds without dropping filters
     disciplineField: fields.discipline,
     categoryRequestId: 0,
     roundRequestId: 0,
+    eventSelectionRevision: 0,
     pendingInitialCategoryValue: "Men Singles",
     pendingInitialRoundValues: new Set(["final"]),
     updateEventName() {},
@@ -70,6 +71,7 @@ test("initial URL query waits for categories and rounds without dropping filters
   });
   context.setTimeout = setTimeout;
   vm.runInContext(readInlineFunctions(
+    "function buildEventFacetParams",
     "async function loadCategories",
     "async function loadRounds",
     "function refreshEventDependentUi",
@@ -83,4 +85,42 @@ test("initial URL query waits for categories and rounds without dropping filters
   assert.equal(calls.filter((url) => url.startsWith("/api/categories?")).length, 1);
   assert.equal(calls.filter((url) => url.startsWith("/api/rounds?")).length, 1);
   assert.match(calls.find((url) => url.startsWith("/api/rounds?")), /category=Men\+Singles/);
+});
+
+test("event-only URL loads categories without rounds or output", async () => {
+  const fields = { source: { value: "wtt" }, event: { value: "2609" }, category: { value: "" } };
+  const calls = [];
+  const context = vm.createContext({
+    URLSearchParams, initialParams: new URLSearchParams("event=2609"),
+    form: { elements: { namedItem: (name) => fields[name] } }, categorySelect: fields.category,
+    genderField: null, disciplineField: null, categoryRequestId: 0, roundRequestId: 0, eventSelectionRevision: 0,
+    updateEventName() {}, loadEventName: async () => {},
+    reportBackgroundError(error) { throw error; },
+    setCategoryOptions() {}, setRoundOptions() {},
+    readJsonResponse: async () => ({ categories: [{ value: "Men Singles", label: "Men Singles" }] }),
+    fetch: async (url) => { calls.push(url); return { ok: true }; },
+    runQuery() { assert.fail("must not auto-output"); },
+  });
+  vm.runInContext(readInlineFunctions(
+    "function buildEventFacetParams", "async function loadCategories", "async function loadRounds",
+    "function refreshEventDependentUi", "async function initializeFromUrl",
+  ), context);
+  await context.initializeFromUrl();
+  assert.deepEqual(calls, ["/api/categories?source=wtt&event=2609"]);
+});
+
+test("all-category selection is sent to round lookup and output URL", async () => {
+  const fields = { source: { value: "wtt" }, event: { value: "2609" }, category: { value: "__all__" } };
+  const calls = [];
+  const context = vm.createContext({
+    URLSearchParams,
+    form: { elements: { namedItem: (name) => fields[name] } }, categorySelect: fields.category,
+    genderField: null, disciplineField: null, roundRequestId: 0,
+    setRoundOptions() {}, readJsonResponse: async () => ({ rounds: [] }),
+    fetch: async (url) => { calls.push(url); return { ok: true }; },
+  });
+  vm.runInContext(readInlineFunctions("function buildEventFacetParams", "async function loadRounds", "function buildQueryString"), context);
+  await context.loadRounds();
+  assert.deepEqual(calls, ["/api/rounds?source=wtt&event=2609&category=__all__"]);
+  assert.equal(context.buildQueryString(new Map([["event", "2609"], ["category", "__all__"]])), "event=2609&category=__all__");
 });

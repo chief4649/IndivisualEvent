@@ -3,7 +3,7 @@
 const { applyWttEventMetadataOverride } = require("./wtt_event_metadata_overrides");
 const { fetchEttuOfficialResults } = require("./ettu_results");
 const { getEttuHistoryEvent } = require("./ettu_history_registry");
-const { normalizeRecordEventId } = require("./record_archive_identity");
+const { isRecordEventId, normalizeRecordEventId } = require("./record_archive_identity");
 const { resolveKnockoutOutcomes } = require("./record_knockout_outcome");
 const { supplementVerifiedWttResults } = require("./wtt_verified_result_supplements");
 const { getZennihonLiveResults, normalizeZennihonEventId } = require("./zennihon_live_results");
@@ -52,6 +52,7 @@ const WTT_RESULT_FALLBACK_PAGE_SIZE = 400;
 const WTT_SUSPICIOUS_RESULT_COUNTS = new Set([30, 200, 300, WTT_RESULT_FALLBACK_PAGE_SIZE, 800]);
 const fs = require("fs");
 const path = require("path");
+const { pipeline } = require("node:stream/promises");
 const zlib = require("zlib");
 
 const DEFAULT_DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
@@ -67,6 +68,8 @@ const DEFAULT_BUNDLED_WTT_SLIM_ARCHIVE_DIR = path.join(__dirname, "wtt-records-s
 const DEFAULT_WTT_ARCHIVE_INDEX_PATH = path.join(DEFAULT_DATA_DIR, "wtt-archive-index.json");
 const DEFAULT_WTT_DATE_INDEX_PATH = path.join(DEFAULT_DATA_DIR, "wtt-date-index.json");
 const DEFAULT_WTT_RECORD_RESOLUTION_CACHE_PATH = path.join(DEFAULT_CACHE_DIR, "wtt-record-source-resolutions.json");
+const LARGE_WTT_OUTPUT_ARCHIVE_BYTES = 12 * 1024 * 1024;
+const WTT_OUTPUT_ARCHIVE_INFO = Symbol("wtt output archive info");
 const LIVE_WTT_PAYLOAD_CACHE_TTL_MS = Number(process.env.LIVE_WTT_PAYLOAD_CACHE_TTL_MS || 0);
 const LIVE_WTT_PAYLOAD_CACHE_MAX_ENTRIES = Number(process.env.LIVE_WTT_PAYLOAD_CACHE_MAX_ENTRIES || 3);
 const WTT_EVENT_ID_ALIASES = {
@@ -1445,6 +1448,50 @@ function readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir = nu
   }
 
   return bestArchive;
+}
+
+async function readOriginalWttOutputArchive(archiveDir, eventId, fallbackArchiveDir, options) {
+  if (!isRecordEventId(eventId)) return null;
+  const legacyDirs = /^TTE\d+$/i.test(eventId) ? [options.wttArchiveDir, options.bundledWttArchiveDir] : [];
+  const directories = new Set([archiveDir, fallbackArchiveDir, ...legacyDirs].filter(Boolean).map((dir) => path.resolve(dir)));
+  const { streamArray } = require("stream-json/streamers/stream-array.js");
+  let best = null;
+  for (const dir of directories) {
+    const archivePath = getWttArchivePath(dir, eventId);
+    const stat = fs.statSync(archivePath, { throwIfNoEntry: false });
+    if (!stat?.isFile()) continue;
+    const matches = [];
+    const identities = [];
+    try {
+      const rows = streamArray.withParserAsStream({ streamKeys: false, streamStrings: false, streamNumbers: false });
+      await pipeline(fs.createReadStream(archivePath), rows, async (source) => {
+        for await (const { value } of source) {
+          // Keep what the archive identity checks need without retaining the raw match cards.
+          identities.push({
+            documentCode: value?.documentCode,
+            match_card: { documentCode: value?.match_card?.documentCode },
+            eventId: value?.eventId,
+            recordSource: value?.recordSource,
+            recordEventId: value?.recordEventId,
+            recordStartDate: value?.recordStartDate,
+            recordEndDate: value?.recordEndDate,
+            startDateLocal: value?.startDateLocal,
+            startDateUtc: getMatchDateStamp(value),
+          });
+          const match = normalizeWttMatch(value);
+          if (match) matches.push(match);
+        }
+      });
+    } catch {
+      continue;
+    }
+    if (!matches.length || (best && best.length >= matches.length) ||
+        !isWttPayloadDateCompatible(identities, eventId, options) ||
+        !isWttPayloadSourceCompatible(identities, eventId, options)) continue;
+    Object.defineProperty(matches, WTT_OUTPUT_ARCHIVE_INFO, { value: { size: stat.size, count: identities.length } });
+    best = matches;
+  }
+  return best;
 }
 
 function writeWttArchive(archiveDir, eventId, payload) {
@@ -4497,9 +4544,12 @@ async function fetchSourceResults(source, eventId, take, options = {}) {
   throw new Error(`Unsupported source: ${source}`);
 }
 
+function normalizeWttMatch(item) {
+  return isPreNormalizedMatch(item) ? normalizePreNormalizedMatch(item) : normalizeOfficialResultItem(item);
+}
+
 function normalizeWttCoveragePayload(payload) {
-  return (Array.isArray(payload) ? payload : []).map((item) =>
-    isPreNormalizedMatch(item) ? normalizePreNormalizedMatch(item) : normalizeOfficialResultItem(item)).filter(Boolean);
+  return (Array.isArray(payload) ? payload : []).map(normalizeWttMatch).filter(Boolean);
 }
 
 async function fetchOfficialWttCoverageMatches(eventId, take, options) {
@@ -4564,10 +4614,16 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
       : (options.bundledWttArchiveDir || null);
     const archiveIndexPath = options.wttArchiveIndexPath || DEFAULT_WTT_ARCHIVE_INDEX_PATH;
     let archived = null;
+    const readArchive = () => options.originalWttOutput
+      ? readOriginalWttOutputArchive(archiveDir, eventId, fallbackArchiveDir, options)
+      : readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir, options);
+    const shouldServeFinishedArchive = (candidate) => candidate && (!refreshCache ||
+      // Refresh the saved original without downloading and buffering another large result set.
+      candidate[WTT_OUTPUT_ARCHIVE_INFO]?.size > LARGE_WTT_OUTPUT_ARCHIVE_BYTES);
     const localArchiveMeta = getWttLocalArchiveMeta(eventId, options);
-    if (!refreshCache && localArchiveMeta.canServeArchiveImmediately) {
-      archived = readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir, options);
-      if (archived) {
+    if (localArchiveMeta.canServeArchiveImmediately && (!refreshCache || options.originalWttOutput)) {
+      archived = await readArchive();
+      if (shouldServeFinishedArchive(archived)) {
         return archived;
       }
     }
@@ -4575,18 +4631,15 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
     const meta = await getWttEventLifecycleMeta(eventId, options);
 
     if (meta.isFinished) {
-      archived = archived || readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir, options);
-      // A finished event can still receive official results after the first
-      // archive write. Explicit refreshes must reach the upstream API so late
-      // semifinal/final results can be added; the response validation below
-      // still protects a usable archive from empty or truncated data.
-      if (archived && !refreshCache) {
+      archived = archived || await readArchive();
+      // Ordinary explicit refreshes can pick up late results from upstream.
+      if (shouldServeFinishedArchive(archived)) {
         return archived;
       }
     }
 
     const livePayloadCacheKey = getLiveWttPayloadCacheKey(eventId, take);
-    if (!refreshCache) {
+    if (!refreshCache && !options.originalWttOutput) {
       const liveCached = readLiveWttPayloadCache(livePayloadCacheKey);
       if (
         shouldReuseCachedPayload(source, liveCached) &&
@@ -4605,31 +4658,29 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
       // A refresh request must not replace a usable finished archive with an
       // empty or truncated upstream response. WTT's result endpoints can
       // temporarily return an incomplete snapshot for an existing event.
-      const storedArchive = archived || readWttArchiveWithFallback(
-        archiveDir,
-        eventId,
-        fallbackArchiveDir,
-        options,
-      );
+      const storedArchive = archived || await readArchive();
+      const originalInfo = storedArchive?.[WTT_OUTPUT_ARCHIVE_INFO];
       if (
         storedArchive &&
-        isWttPayloadSourceCompatible(storedArchive, eventId, options) &&
+        (originalInfo || isWttPayloadSourceCompatible(storedArchive, eventId, options)) &&
         (
           !Array.isArray(payload) ||
           !shouldReuseCachedPayload(source, payload) ||
-          payload.length < storedArchive.length
+          payload.length < (originalInfo?.count ?? storedArchive.length)
         )
       ) {
         return storedArchive;
       }
-      const mergedPayload = options.mergeLiveWttArchive
+      const mergedPayload = options.mergeLiveWttArchive && !options.originalWttOutput
         ? mergeWttOfficialResultPayloads(payload, storedArchive)
         : payload;
 
       if (shouldReuseCachedPayload(source, mergedPayload)) {
         writeLiveWttPayloadCache(livePayloadCacheKey, mergedPayload);
         const timestamp = new Date().toISOString();
-        const archiveWrite = options.skipWttArchiveWrite
+        const largeExistingOriginal = options.originalWttOutput &&
+          fs.statSync(getWttArchivePath(archiveDir, eventId), { throwIfNoEntry: false })?.size > LARGE_WTT_OUTPUT_ARCHIVE_BYTES;
+        const archiveWrite = options.skipWttArchiveWrite || largeExistingOriginal
           ? { written: false, skipped: true }
           : isWebgenWttEvent(eventId)
           ? { written: false }
@@ -4655,12 +4706,7 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
 
       return mergedPayload;
     } catch (error) {
-      archived = archived || readWttArchiveWithFallback(
-        archiveDir,
-        eventId,
-        fallbackArchiveDir,
-        options,
-      );
+      archived = archived || await readArchive();
       if (archived) {
         if (meta.isFinished || isLikelyTransientExternalFetchError(error)) {
           return archived;
@@ -6499,11 +6545,12 @@ async function getProcessedMatches(options = {}) {
       requireWttSubEventSupplementForSuspicious: args.requireWttSubEventSupplementForSuspicious,
       refreshWttApi: args.refreshCache,
       skipWttArchiveWrite: args.skipWttArchiveWrite,
+      originalWttOutput: args.originalWttOutput,
     },
   );
-  const normalized = args.source === "zennihon"
+  const normalized = args.source === "zennihon" || payload[WTT_OUTPUT_ARCHIVE_INFO]
     ? payload.filter(Boolean)
-    : payload.map((item) => (isPreNormalizedMatch(item) ? normalizePreNormalizedMatch(item) : normalizeOfficialResultItem(item))).filter(Boolean);
+    : payload.map(normalizeWttMatch).filter(Boolean);
   const resolvedNormalized = resolveKnockoutOutcomes(args.source === "wtt"
     ? supplementVerifiedWttResults(args.event, normalized) : normalized);
   const translations = readTranslations(args.translations);

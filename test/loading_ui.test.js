@@ -79,6 +79,20 @@ test("main output prevents duplicate requests and restores loading state after s
   }
 });
 
+test("switching events clears output and ignores the previous event response", async () => {
+  const {get, context, run} = setup();
+  const pending = deferred();
+  context.fetch = () => pending.promise;
+  context.readJsonResponse = async () => ({output: "previous event result", meta: {returnedMatches: 1, fetchedMatches: 1, availableRounds: []}});
+  const old = run("runQuery()");
+  run("resetEventChoices()");
+  pending.resolve({ok: true});
+  await old;
+  assert.equal(get("output").textContent, "ここに整形結果が表示されます。");
+  assert.equal(get("field:category").value, "");
+  assert.equal(get("submit").disabled, false);
+});
+
 test("outdated event search cannot clear a newer spinner or repopulate cleared input", async () => {
   const {get, context, run} = setup();
   const pending = [];

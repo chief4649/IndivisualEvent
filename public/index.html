@@ -700,8 +700,9 @@
             <div class="row">
               <label>
                 種目
-                <select name="category">
-                  <option value="">すべて</option>
+                <select name="category" required>
+                  <option value="" disabled selected>種目を選択</option>
+                  <option value="__all__">すべて</option>
                 </select>
               </label>
               <label>
@@ -946,6 +947,7 @@
       let eventNameRequestId = 0;
       let categoryRequestId = 0;
       let roundRequestId = 0;
+      let eventSelectionRevision = 0;
       let eventSearchRequestId = 0;
       let playerSearchRequestId = 0;
       let playerRecordsRequestId = 0;
@@ -1149,6 +1151,7 @@
               }
 
               button.addEventListener("click", () => {
+                resetEventChoices();
                 form.elements.namedItem("event").value = item.event;
                 eventSearchRequestId += 1;
                 eventSearchResults.innerHTML = "";
@@ -1686,13 +1689,14 @@
       function setCategoryOptions(categories) {
         const previousValue = categorySelect.value;
         const restoredValue = previousValue || pendingInitialCategoryValue;
-        const options = [{ value: "", label: "すべて" }, ...categories];
+        const options = [{ value: "", label: "種目を選択" }, { value: "__all__", label: "すべて" }, ...categories];
         categorySelect.innerHTML = "";
 
         options.forEach((option) => {
           const el = document.createElement("option");
           el.value = option.value;
           el.textContent = option.label;
+          el.disabled = !option.value;
           categorySelect.appendChild(el);
         });
 
@@ -1704,9 +1708,18 @@
         return Array.from(roundOptions.querySelectorAll('input[name="round"]:checked')).map((input) => input.value);
       }
 
-      function clearRoundSelectionsForEventChange() {
-        roundOptions.innerHTML = "";
+      function resetEventChoices() {
+        categoryRequestId += 1;
+        roundRequestId += 1;
+        eventSelectionRevision += 1;
+        pendingInitialCategoryValue = "";
         pendingInitialRoundValues = new Set();
+        categorySelect.value = "";
+        setCategoryOptions([]);
+        roundOptions.innerHTML = "";
+        setMeta([]);
+        setStatus("準備できました。");
+        output.textContent = "ここに整形結果が表示されます。";
       }
 
       function setRoundOptions(rounds) {
@@ -1736,70 +1749,52 @@
         pendingInitialRoundValues = new Set();
       }
 
+      function buildEventFacetParams(category = "") {
+        const params = new URLSearchParams({
+          source: form.elements.namedItem("source")?.value?.trim() || "wtt",
+          event: form.elements.namedItem("event")?.value?.trim() || "",
+        });
+        if (category) params.set("category", category);
+        if (genderField?.value?.trim()) params.set("gender", genderField.value.trim());
+        if (disciplineField?.value?.trim()) params.set("discipline", disciplineField.value.trim());
+        return params;
+      }
+
       async function loadCategories() {
-        const sourceValue = form.elements.namedItem("source")?.value?.trim() || "wtt";
-        const eventValue = form.elements.namedItem("event")?.value?.trim() || "";
-        const genderValue = genderField?.value?.trim() || "";
-        const disciplineValue = disciplineField?.value?.trim() || "";
-        if (!eventValue) {
+        const searchParams = buildEventFacetParams();
+        const requestId = ++categoryRequestId;
+        if (!searchParams.get("event")) {
+          roundRequestId += 1;
           setCategoryOptions([]);
           setRoundOptions([]);
           return;
         }
 
-        const requestId = ++categoryRequestId;
-        const searchParams = new URLSearchParams();
-        searchParams.set("source", sourceValue);
-        searchParams.set("event", eventValue);
-        if (genderValue) {
-          searchParams.set("gender", genderValue);
-        }
-        if (disciplineValue) {
-          searchParams.set("discipline", disciplineValue);
-        }
-        const response = await fetch(`/api/categories?${searchParams.toString()}`);
+        const query = searchParams.toString();
+        const response = await fetch(`/api/categories?${query}`);
         const data = await readJsonResponse(response, "種目一覧の読み込みに失敗しました。");
+        if (requestId !== categoryRequestId || query !== buildEventFacetParams().toString()) return;
         if (!response.ok) {
           throw new Error(data.error || "種目一覧の読み込みに失敗しました。");
-        }
-        if (requestId !== categoryRequestId) {
-          return;
         }
         setCategoryOptions(data.categories || []);
         await loadRounds();
       }
 
       async function loadRounds() {
-        const sourceValue = form.elements.namedItem("source")?.value?.trim() || "wtt";
-        const eventValue = form.elements.namedItem("event")?.value?.trim() || "";
-        const genderValue = form.elements.namedItem("gender")?.value?.trim() || "";
-        const disciplineValue = form.elements.namedItem("discipline")?.value?.trim() || "";
-        if (!eventValue) {
+        const searchParams = buildEventFacetParams(categorySelect.value);
+        const requestId = ++roundRequestId;
+        if (!searchParams.get("event") || !searchParams.has("category")) {
           setRoundOptions([]);
           return;
         }
 
-        const requestId = ++roundRequestId;
-        const searchParams = new URLSearchParams();
-        searchParams.set("source", sourceValue);
-        searchParams.set("event", eventValue);
-        if (categorySelect.value) {
-          searchParams.set("category", categorySelect.value);
-        }
-        if (genderValue) {
-          searchParams.set("gender", genderValue);
-        }
-        if (disciplineValue) {
-          searchParams.set("discipline", disciplineValue);
-        }
-
-        const response = await fetch(`/api/rounds?${searchParams.toString()}`);
+        const query = searchParams.toString();
+        const response = await fetch(`/api/rounds?${query}`);
         const data = await readJsonResponse(response, "ラウンド一覧の読み込みに失敗しました。");
+        if (requestId !== roundRequestId || query !== buildEventFacetParams(categorySelect.value).toString()) return;
         if (!response.ok) {
           throw new Error(data.error || "ラウンド一覧の読み込みに失敗しました。");
-        }
-        if (requestId !== roundRequestId) {
-          return;
         }
         setRoundOptions(data.rounds || []);
       }
@@ -2195,6 +2190,7 @@
 
       async function runQuery() {
         if (mainQueryRunning) return;
+        const revision = eventSelectionRevision;
         mainQueryRunning = true;
         mainSubmitButton.disabled = true;
         setBusy(output, true);
@@ -2207,6 +2203,7 @@
         try {
           const response = await fetch(`/api/individual-matches?${query}`);
           const data = await readJsonResponse(response, "取得に失敗しました。");
+          if (revision !== eventSelectionRevision) return;
           if (!response.ok) {
             throw new Error(data.error || "取得に失敗しました。");
           }
@@ -2238,8 +2235,10 @@
           ]);
           history.replaceState(null, "", `/?${query}`);
         } catch (error) {
-          setStatus("失敗しました。");
-          output.textContent = error.message;
+          if (revision === eventSelectionRevision) {
+            setStatus("失敗しました。");
+            output.textContent = error.message;
+          }
         } finally {
           mainQueryRunning = false;
           mainSubmitButton.disabled = false;
@@ -2275,8 +2274,9 @@
           }
         }
 
+        const revision = eventSelectionRevision;
         await refreshEventDependentUi();
-        if (params.get("event")) {
+        if (revision === eventSelectionRevision && params.get("event") && params.get("category") && categorySelect.value) {
           runQuery();
         }
       }
@@ -2294,7 +2294,7 @@
       }
 
       form.elements.namedItem("event").addEventListener("input", () => {
-        clearRoundSelectionsForEventChange();
+        resetEventChoices();
         refreshEventNameImmediately();
         scheduleEventDependentUiRefresh();
       });
@@ -2304,6 +2304,7 @@
       });
 
       form.elements.namedItem("source").addEventListener("change", () => {
+        resetEventChoices();
         refreshEventDependentUi();
         loadEventSearchResults().catch(reportBackgroundError);
       });

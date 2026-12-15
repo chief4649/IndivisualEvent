@@ -4,6 +4,7 @@
 *.log
 deploy_data_test/
 data/
+node_modules/
 zennihon-records/
 player-records-index/head-to-head-rounds.json
 

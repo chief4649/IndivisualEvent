@@ -3,7 +3,8 @@ FROM node:22-alpine
 
 WORKDIR /app
 
-COPY package.json ./
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY extract_individual_matches.js ./
 COPY ettu_results.js ./
 COPY dakar_results.js ./

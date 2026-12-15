@@ -2753,13 +2753,14 @@ function buildOptions(searchParams) {
   const format = pickFormat(searchParams);
   const source = normalizeSource(searchParams.get("source") || "wtt");
   const event = resolveEventId(source, searchParams.get("event"));
+  const category = searchParams.get("category");
   const refreshCache = parseBoolean(searchParams.get("refreshCache"));
   const rounds = searchParams.getAll("round").map((value) => String(value || "").trim()).filter(Boolean);
 
   return {
     source,
     event,
-    category: searchParams.get("category") || null,
+    category: category === "__all__" ? null : category || null,
     gender: searchParams.get("gender") || null,
     discipline: searchParams.get("discipline") || null,
     round: rounds.length > 1 ? rounds : rounds[0] || null,
@@ -2785,6 +2786,7 @@ function buildOptions(searchParams) {
     bundledIttfArchiveDir: path.join(__dirname, "ittf-records"),
     bundledIttfSlimArchiveDir: path.join(__dirname, "ittf-records-slim"),
     wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
+    originalWttOutput: source === "wtt",
     refreshCache,
     ...(source === "zennihon" && isZennihonLiveEvent(event) ? { zennihonLiveMode: "snapshot" } : {}),
     omitSetCounts: parseBoolean(searchParams.get("omitSetCounts")),
@@ -3688,6 +3690,7 @@ function buildProcessedMatchesCacheKey(options = {}) {
     source: options.source || "wtt",
     event: options.event || "",
     take: options.take ?? null,
+    originalWttOutput: Boolean(options.originalWttOutput),
   });
 }
 
@@ -3712,6 +3715,7 @@ function buildBaseProcessedMatchesOptions(options = {}) {
     wttDateIndexPath: options.wttDateIndexPath || WTT_DATE_INDEX_PATH,
     wttRecordResolutionCachePath: options.wttRecordResolutionCachePath || path.join(CACHE_DIR, "wtt-record-source-resolutions.json"),
     refreshCache: Boolean(options.refreshCache),
+    originalWttOutput: Boolean(options.originalWttOutput),
   };
 }
 
@@ -3916,21 +3920,7 @@ async function handleCategoriesApi(requestUrl, response) {
     }
 
     const result = await getProcessedMatchesCached({
-      source: options.source,
-      event: options.event,
-      gender: options.gender,
-      discipline: options.discipline,
-      take: options.take,
-      translations: TRANSLATIONS_PATH,
-      rules: RULES_PATH,
-      cacheDir: CACHE_DIR,
-      wttArchiveDir: WTT_ARCHIVE_DIR,
-      wttSlimArchiveDir: WTT_SLIM_ARCHIVE_DIR,
-      bundledWttArchiveDir: BUNDLED_WTT_ARCHIVE_DIR,
-      bundledWttSlimArchiveDir: BUNDLED_WTT_SLIM_ARCHIVE_DIR,
-      wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
-      refreshCache: options.refreshCache,
-      zennihonLiveMode: options.zennihonLiveMode,
+      ...options, category: null, round: null, contains: null, docCode: null, limit: null,
     });
 
     sendJson(response, 200, {
@@ -3956,22 +3946,7 @@ async function handleRoundsApi(requestUrl, response) {
     }
 
     const result = await getProcessedMatchesCached({
-      source: options.source,
-      event: options.event,
-      category: options.category,
-      gender: options.gender,
-      discipline: options.discipline,
-      take: options.take,
-      translations: TRANSLATIONS_PATH,
-      rules: RULES_PATH,
-      cacheDir: CACHE_DIR,
-      wttArchiveDir: WTT_ARCHIVE_DIR,
-      wttSlimArchiveDir: WTT_SLIM_ARCHIVE_DIR,
-      bundledWttArchiveDir: BUNDLED_WTT_ARCHIVE_DIR,
-      bundledWttSlimArchiveDir: BUNDLED_WTT_SLIM_ARCHIVE_DIR,
-      wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
-      refreshCache: options.refreshCache,
-      zennihonLiveMode: options.zennihonLiveMode,
+      ...options, round: null, contains: null, docCode: null, limit: null,
     });
 
     sendJson(response, 200, {

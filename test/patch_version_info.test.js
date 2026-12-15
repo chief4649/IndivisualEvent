@@ -18,6 +18,8 @@ test("version patch runs on current initializer and is idempotent", (t) => {
 
   const patch = path.join(tempDir, "patch_version_info.js");
   const htmlPath = path.join(tempDir, "public", "index.html");
+  const original = fs.readFileSync(htmlPath, "utf8");
+  const initializer = /      async function initializeFromUrl\(\) \{[\s\S]*?\n      \}/;
   const env = { ...process.env, APP_UPDATED_AT: "2026-10-15T00:00:00Z" };
   execFileSync(process.execPath, [patch], { env, stdio: "pipe" });
   const patched = fs.readFileSync(htmlPath, "utf8");
@@ -25,7 +27,7 @@ test("version patch runs on current initializer and is idempotent", (t) => {
   assert.match(patched, /function loadVersionInfo\(\)/);
   assert.equal((patched.match(/loadVersionInfo\(\);/g) || []).length, 1);
   assert.match(patched, /loadVersionInfo\(\);\s*initializeFromUrl\(\);/);
-  assert.match(patched, /await refreshEventDependentUi\(\);\s*if \(params\.get\("event"\)\) \{\s*runQuery\(\);/);
+  assert.equal(patched.match(initializer)?.[0], original.match(initializer)[0]);
 
   execFileSync(process.execPath, [patch], { env, stdio: "pipe" });
   assert.equal(fs.readFileSync(htmlPath, "utf8"), patched);
