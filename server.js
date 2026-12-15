@@ -33,6 +33,7 @@ const { runNightlyMatchCoverage, selectCoverageEvents } = require("./nightly_mat
 const { createMirrorSource } = require("./local_mirror");
 const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
 const { normalizeZennihonEventId, isZennihonLiveEvent } = require("./zennihon_live_results");
+const { buildEventCategoryIndex, readStoredEventCategories, writeStoredEventCategories } = require("./event_category_index");
 const compareNumericText = new Intl.Collator("en", { numeric: true }).compare;
 
 const {
@@ -44,6 +45,7 @@ const {
   createArgs,
   fetchOfficialResultsCached,
   fetchOfficialWttCoverageMatches,
+  getWttCategoryArchiveSignature,
   getWttEventLifecycleMeta,
   getProcessedMatches,
   inferGender,
@@ -95,6 +97,8 @@ function getEventArchiveDir(dataDir, source, kind = "raw") {
 const TRANSLATIONS_PATH = path.join(DATA_DIR, "translations.ja.json");
 const RULES_PATH = path.join(DATA_DIR, "rules.json");
 const CACHE_DIR = path.join(DATA_DIR, ".cache");
+const EVENT_CATEGORY_INDEX_DIR = path.join(CACHE_DIR, "event-category-index");
+const BUNDLED_EVENT_CATEGORY_INDEX_DIR = path.join(__dirname, "event-category-index");
 const ZENNIHON_ARCHIVE_DIR = path.join(DATA_DIR, "zennihon-records");
 const WTT_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records");
 const WTT_SLIM_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records-slim");
@@ -3910,15 +3914,56 @@ async function handleApi(requestUrl, response) {
   }
 }
 
-async function handleCategoriesApi(requestUrl, response) {
+function readCurrentEventCategories(options) {
   try {
-    refreshTranslationsInBackground("categories");
-    const options = buildOptions(requestUrl.searchParams);
-    if (!options.event) {
-      sendJson(response, 400, { error: "event is required" });
-      return;
-    }
+    const signature = getWttCategoryArchiveSignature(options.event, options);
+    if (!signature) return null;
+    return readStoredEventCategories(EVENT_CATEGORY_INDEX_DIR, options.event, signature)
+      ?? readStoredEventCategories(BUNDLED_EVENT_CATEGORY_INDEX_DIR, options.event, signature);
+  } catch {
+    return null;
+  }
+}
 
+function handleCategoriesApi(requestUrl, response) {
+  const options = buildOptions(requestUrl.searchParams);
+  if (!options.event) {
+    sendJson(response, 400, { error: "event is required" });
+    return;
+  }
+  const useIndex = options.originalWttOutput && !options.refreshCache;
+  const sendIndexed = (rows, indexState) => sendJson(response, 200, {
+    source: options.source,
+    event: options.event,
+    categories: summarizeCategories(applyFilters(rows, { gender: options.gender, discipline: options.discipline })),
+  }, { "x-event-category-index": indexState });
+
+  const ready = useIndex ? readCurrentEventCategories(options) : null;
+  if (ready) {
+    sendIndexed(ready, "hit");
+    return;
+  }
+
+  runHeavyApi(async () => {
+    if (useIndex) {
+      // A preceding request may have built this index while we were queued.
+      const afterWait = readCurrentEventCategories(options);
+      if (afterWait) return sendIndexed(afterWait, "hit");
+
+      const built = await buildEventCategoryIndex(options.event, options).catch((error) => {
+        console.warn(`[event-categories] ${options.event}:`, error.message);
+        return null;
+      });
+      if (built) {
+        try {
+          writeStoredEventCategories(EVENT_CATEGORY_INDEX_DIR, options.event, built);
+        } catch (error) {
+          console.warn(`[event-categories] ${options.event}:`, error.message);
+        }
+        return sendIndexed(built.rows, "rebuilt");
+      }
+    }
+    refreshTranslationsInBackground("categories");
     const result = await getProcessedMatchesCached({
       ...options, category: null, round: null, contains: null, docCode: null, limit: null,
     });
@@ -3929,11 +3974,7 @@ async function handleCategoriesApi(requestUrl, response) {
       categories: summarizeCategories(result.filtered),
     });
     scheduleDerivedIndexesForFinishedWttEvent(options);
-  } catch (error) {
-    sendJson(response, 500, {
-      error: createFriendlyErrorMessage(error),
-    });
-  }
+  }, response);
 }
 
 async function handleRoundsApi(requestUrl, response) {
@@ -10902,7 +10943,7 @@ function startServer() {
       )
     ) {
       if (requestUrl.pathname === "/api/categories") {
-        runHeavyApi(() => handleCategoriesApi(requestUrl, response), response);
+        handleCategoriesApi(requestUrl, response);
       } else if (requestUrl.pathname === "/api/rounds") {
         runHeavyApi(() => handleRoundsApi(requestUrl, response), response);
       } else if (requestUrl.pathname === "/api/events/search") {

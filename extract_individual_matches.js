@@ -1450,14 +1450,25 @@ function readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir = nu
   return bestArchive;
 }
 
-async function readOriginalWttOutputArchive(archiveDir, eventId, fallbackArchiveDir, options) {
-  if (!isRecordEventId(eventId)) return null;
+function getWttOutputArchiveDirs(eventId, options) {
+  const wttDir = options.wttArchiveDir || DEFAULT_WTT_ARCHIVE_DIR;
+  return /^TTE\d+$/i.test(eventId)
+    ? { archiveDir: options.ittfArchiveDir || wttDir, fallbackArchiveDir: options.bundledIttfArchiveDir || options.bundledWttArchiveDir || null }
+    : { archiveDir: wttDir, fallbackArchiveDir: options.bundledWttArchiveDir || null };
+}
+
+function getOriginalWttOutputArchivePaths(eventId, options) {
+  if (!isRecordEventId(eventId)) return [];
+  const { archiveDir, fallbackArchiveDir } = getWttOutputArchiveDirs(eventId, options);
   const legacyDirs = /^TTE\d+$/i.test(eventId) ? [options.wttArchiveDir, options.bundledWttArchiveDir] : [];
-  const directories = new Set([archiveDir, fallbackArchiveDir, ...legacyDirs].filter(Boolean).map((dir) => path.resolve(dir)));
+  const dirs = [archiveDir, fallbackArchiveDir, ...legacyDirs].filter(Boolean).map((dir) => path.resolve(dir));
+  return [...new Set(dirs)].map((dir) => getWttArchivePath(dir, eventId));
+}
+
+async function readOriginalWttOutputArchive(eventId, options) {
   const { streamArray } = require("stream-json/streamers/stream-array.js");
   let best = null;
-  for (const dir of directories) {
-    const archivePath = getWttArchivePath(dir, eventId);
+  for (const archivePath of getOriginalWttOutputArchivePaths(eventId, options)) {
     const stat = fs.statSync(archivePath, { throwIfNoEntry: false });
     if (!stat?.isFile()) continue;
     const matches = [];
@@ -1492,6 +1503,40 @@ async function readOriginalWttOutputArchive(archiveDir, eventId, fallbackArchive
     best = matches;
   }
   return best;
+}
+
+function getWttCategoryArchiveSignature(eventId, options = {}) {
+  const files = getOriginalWttOutputArchivePaths(eventId, options).flatMap((filePath) => {
+    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+    if (!stat?.isFile()) return [];
+    const dir = path.dirname(filePath);
+    const bundled = dir === DEFAULT_BUNDLED_WTT_ARCHIVE_DIR || dir === path.join(__dirname, "ittf-records");
+    // Image layers preserve archive mtimes but may assign new inodes/ctimes.
+    return [[filePath, stat.size, bundled ? Math.floor(stat.mtimeMs / 1000) : stat.mtimeMs, bundled ? null : stat.ctimeMs]];
+  });
+  if (!files.length) return null;
+  const { canServeArchiveImmediately, mergedEntry } = getWttLocalArchiveMeta(eventId, options);
+  if (!canServeArchiveImmediately) return null;
+  return JSON.stringify([
+    files,
+    mergedEntry.startDate || null,
+    mergedEntry.endDate || null,
+    /^WTT\b/i.test(String(mergedEntry.eventName || mergedEntry.title || "").trim()),
+    String(mergedEntry.resultSource || "").trim().toLowerCase(),
+  ]);
+}
+
+async function readWttOriginalCategories(eventId, options) {
+  const matches = await readOriginalWttOutputArchive(eventId, options);
+  if (!matches) return null;
+  const seen = new Map();
+  for (const match of supplementVerifiedWttResults(eventId, matches)) {
+    const categoryName = String(match.categoryName || "");
+    const gender = String(match.gender || "");
+    const discipline = String(match.discipline || "");
+    seen.set(JSON.stringify([categoryName, gender, discipline]), { categoryName, gender, discipline });
+  }
+  return [...seen.values()];
 }
 
 function writeWttArchive(archiveDir, eventId, payload) {
@@ -4605,17 +4650,11 @@ function readStoredWttCoverageMatches(eventId, options, { originalOnly = false, 
 
 async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refreshCache, options = {}) {
   if (source === "wtt") {
-    const isIttfRecord = /^TTE\d+$/i.test(String(eventId || "").trim());
-    const archiveDir = isIttfRecord
-      ? (options.ittfArchiveDir || options.wttArchiveDir || DEFAULT_WTT_ARCHIVE_DIR)
-      : (options.wttArchiveDir || DEFAULT_WTT_ARCHIVE_DIR);
-    const fallbackArchiveDir = isIttfRecord
-      ? (options.bundledIttfArchiveDir || options.bundledWttArchiveDir || null)
-      : (options.bundledWttArchiveDir || null);
+    const { archiveDir, fallbackArchiveDir } = getWttOutputArchiveDirs(eventId, options);
     const archiveIndexPath = options.wttArchiveIndexPath || DEFAULT_WTT_ARCHIVE_INDEX_PATH;
     let archived = null;
     const readArchive = () => options.originalWttOutput
-      ? readOriginalWttOutputArchive(archiveDir, eventId, fallbackArchiveDir, options)
+      ? readOriginalWttOutputArchive(eventId, options)
       : readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir, options);
     const shouldServeFinishedArchive = (candidate) => candidate && (!refreshCache ||
       // Refresh the saved original without downloading and buffering another large result set.
@@ -6654,6 +6693,7 @@ module.exports = {
   formatList,
   formatText,
   getWttEventLifecycleMeta,
+  getWttCategoryArchiveSignature,
   getWttPayloadFormat,
   getNameTranslationCandidates,
   getProcessedMatches,
@@ -6671,6 +6711,7 @@ module.exports = {
   parseArgs,
   readZennihonArchive,
   readStoredWttCoverageMatches,
+  readWttOriginalCategories,
   readRules,
   readTranslations,
   readWttArchive,

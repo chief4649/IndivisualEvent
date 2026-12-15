@@ -5,6 +5,7 @@
 deploy_data_test/
 data/
 node_modules/
+/event-category-index/
 zennihon-records/
 player-records-index/head-to-head-rounds.json
 

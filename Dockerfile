@@ -6,6 +6,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY extract_individual_matches.js ./
+COPY event_category_index.js ./
 COPY ettu_results.js ./
 COPY dakar_results.js ./
 COPY ettu_history_registry.js ./
@@ -59,6 +60,7 @@ COPY --link player-records-index/event-records ./player-records-index/event-reco
 COPY --link player-records-index/event-records-manifest.json ./player-records-index/event-records-manifest.json
 
 RUN node -e 'for (const file of ["server.js", "crawl_wtt_archives.js"]) { const source = require("fs").readFileSync(file, "utf8"); for (const match of source.matchAll(/require\("(\.\/[^\"]+)"\)/g)) require.resolve(match[1]); }'
+RUN node --max-old-space-size=160 -r ./runtime_legacy_ittf_patch.js event_category_index.js
 RUN node patch_version_info.js
 
 ENV NODE_ENV=production
