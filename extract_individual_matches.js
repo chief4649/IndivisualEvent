@@ -6,6 +6,7 @@ const { getEttuHistoryEvent } = require("./ettu_history_registry");
 const { isRecordEventId, normalizeRecordEventId } = require("./record_archive_identity");
 const { resolveKnockoutOutcomes } = require("./record_knockout_outcome");
 const { supplementVerifiedWttResults } = require("./wtt_verified_result_supplements");
+const { readWttOutputArchiveProof, writeWttOutputArchiveProof } = require("./wtt_output_archive_proof");
 const { getZennihonLiveResults, normalizeZennihonEventId } = require("./zennihon_live_results");
 
 const WTT_OFFICIAL_RESULT_URLS = [
@@ -53,6 +54,7 @@ const WTT_SUSPICIOUS_RESULT_COUNTS = new Set([30, 200, 300, WTT_RESULT_FALLBACK_
 const fs = require("fs");
 const path = require("path");
 const { pipeline } = require("node:stream/promises");
+const { isDeepStrictEqual } = require("node:util");
 const zlib = require("zlib");
 
 const DEFAULT_DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
@@ -69,6 +71,13 @@ const DEFAULT_WTT_ARCHIVE_INDEX_PATH = path.join(DEFAULT_DATA_DIR, "wtt-archive-
 const DEFAULT_WTT_DATE_INDEX_PATH = path.join(DEFAULT_DATA_DIR, "wtt-date-index.json");
 const DEFAULT_WTT_RECORD_RESOLUTION_CACHE_PATH = path.join(DEFAULT_CACHE_DIR, "wtt-record-source-resolutions.json");
 const LARGE_WTT_OUTPUT_ARCHIVE_BYTES = 12 * 1024 * 1024;
+const MAX_VERIFIED_SLIM_BYTES = 4 * 1024 * 1024;
+const OUTPUT_ARCHIVE_PROOF_DIR = "wtt-output-archive-proofs";
+const BUNDLED_OUTPUT_ARCHIVE_PROOF_DIR = path.join(__dirname, OUTPUT_ARCHIVE_PROOF_DIR);
+const BUNDLED_OUTPUT_ARCHIVE_DIRS = new Set([
+  DEFAULT_BUNDLED_WTT_ARCHIVE_DIR, DEFAULT_BUNDLED_WTT_SLIM_ARCHIVE_DIR,
+  path.join(__dirname, "ittf-records"), path.join(__dirname, "ittf-records-slim"),
+]);
 const WTT_OUTPUT_ARCHIVE_INFO = Symbol("wtt output archive info");
 const LIVE_WTT_PAYLOAD_CACHE_TTL_MS = Number(process.env.LIVE_WTT_PAYLOAD_CACHE_TTL_MS || 0);
 const LIVE_WTT_PAYLOAD_CACHE_MAX_ENTRIES = Number(process.env.LIVE_WTT_PAYLOAD_CACHE_MAX_ENTRIES || 3);
@@ -1499,35 +1508,168 @@ async function readOriginalWttOutputArchive(eventId, options) {
     if (!matches.length || (best && best.length >= matches.length) ||
         !isWttPayloadDateCompatible(identities, eventId, options) ||
         !isWttPayloadSourceCompatible(identities, eventId, options)) continue;
-    Object.defineProperty(matches, WTT_OUTPUT_ARCHIVE_INFO, { value: { size: stat.size, count: identities.length } });
+    Object.defineProperty(matches, WTT_OUTPUT_ARCHIVE_INFO, {
+      value: { size: stat.size, count: identities.length, kind: "original" },
+    });
     best = matches;
   }
   return best;
 }
 
-function getWttCategoryArchiveSignature(eventId, options = {}) {
-  const files = getOriginalWttOutputArchivePaths(eventId, options).flatMap((filePath) => {
-    const stat = fs.statSync(filePath, { throwIfNoEntry: false });
-    if (!stat?.isFile()) return [];
-    const dir = path.dirname(filePath);
-    const bundled = dir === DEFAULT_BUNDLED_WTT_ARCHIVE_DIR || dir === path.join(__dirname, "ittf-records");
-    // Image layers preserve archive mtimes but may assign new inodes/ctimes.
-    return [[filePath, stat.size, bundled ? Math.floor(stat.mtimeMs / 1000) : stat.mtimeMs, bundled ? null : stat.ctimeMs]];
-  });
+function getWttOutputFileVersion(filePath) {
+  const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+  if (!stat?.isFile()) return null;
+  const exact = [filePath, stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino];
+  // Image layers can assign new inodes/ctimes. Portable proofs only come from the immutable image.
+  const portable = BUNDLED_OUTPUT_ARCHIVE_DIRS.has(path.dirname(filePath))
+    ? [filePath, stat.size, Math.floor(stat.mtimeMs / 1000), null]
+    : exact;
+  return { exact, portable };
+}
+
+function getWttOriginalArchiveSignatures(eventId, options) {
+  const files = getOriginalWttOutputArchivePaths(eventId, options).map(getWttOutputFileVersion).filter(Boolean);
   if (!files.length) return null;
   const { canServeArchiveImmediately, mergedEntry } = getWttLocalArchiveMeta(eventId, options);
   if (!canServeArchiveImmediately) return null;
-  return JSON.stringify([
-    files,
+  const identity = [
     mergedEntry.startDate || null,
     mergedEntry.endDate || null,
     /^WTT\b/i.test(String(mergedEntry.eventName || mergedEntry.title || "").trim()),
     String(mergedEntry.resultSource || "").trim().toLowerCase(),
-  ]);
+  ];
+  return {
+    exact: JSON.stringify([files.map((file) => file.exact), ...identity]),
+    portable: JSON.stringify([files.map((file) => file.portable), ...identity]),
+  };
+}
+
+function getWttCategoryArchiveSignature(eventId, options = {}) {
+  return getWttOriginalArchiveSignatures(eventId, options)?.portable ?? null;
+}
+
+function getWttOutputArchiveSignature(eventId, options = {}) {
+  return getWttOriginalArchiveSignatures(eventId, options)?.exact ?? null;
+}
+
+function getWttSlimOutputFiles(eventId, options) {
+  const ittf = /^TTE\d+$/i.test(eventId);
+  const dirs = [ittf && options.ittfSlimArchiveDir, ittf && options.bundledIttfSlimArchiveDir,
+    options.wttSlimArchiveDir, options.bundledWttSlimArchiveDir].filter(Boolean).map((dir) => path.resolve(dir));
+  return [...new Set(dirs)].flatMap((dir) => {
+    const filePath = getWttArchivePath(dir, eventId);
+    const version = getWttOutputFileVersion(filePath);
+    if (!version || version.exact[1] > MAX_VERIFIED_SLIM_BYTES) return [];
+    return [{ filePath, exact: JSON.stringify(version.exact), portable: JSON.stringify(version.portable) }];
+  });
+}
+
+async function readSlimOutputCandidate(file, eventId, options) {
+  try {
+    const payload = JSON.parse(await fs.promises.readFile(file.filePath, "utf8"));
+    const version = getWttOutputFileVersion(file.filePath);
+    if (!version || JSON.stringify(version.exact) !== file.exact ||
+        !Array.isArray(payload) || !payload.length || !payload.every(isPreNormalizedMatch) ||
+        !isWttPayloadDateCompatible(payload, eventId, options) ||
+        !isWttPayloadSourceCompatible(payload, eventId, options)) return null;
+    return payload.map(normalizePreNormalizedMatch);
+  } catch {
+    return null;
+  }
+}
+
+function resolveWttOutputMatches(eventId, matches) {
+  return resolveKnockoutOutcomes(supplementVerifiedWttResults(eventId, matches));
+}
+
+function withoutEmptyIrm(competitor) {
+  if (!competitor || competitor.irm !== null) return competitor;
+  const { irm, ...rest } = competitor;
+  return rest;
+}
+
+function formattedWttCompetitors(row) {
+  if (!Array.isArray(row?.competitors)) return row;
+  return { ...row, competitors: row.competitors.map(withoutEmptyIrm) };
+}
+
+function formattedWttMatch({ id, venue, table, startDateLocal, startDateUtc, searchDateTokens, ...match }) {
+  // Omit only non-rendered schedule fields and the empty IRM marker stripped by the slim builder.
+  // All nested rubbers, participants, real result markers and game scores must still match.
+  if (Array.isArray(match.singles)) match.singles = match.singles.map(formattedWttCompetitors);
+  return formattedWttCompetitors(match);
+}
+
+function compareWttOutputArchives(original, slim) {
+  if (isDeepStrictEqual(original, slim)) return "full";
+  if (original.length === slim.length && original.every((match, i) =>
+    isDeepStrictEqual(formattedWttMatch(match), formattedWttMatch(slim[i])))) return "formatted";
+  return null;
+}
+
+async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_DIR, { buildBundledProof = false } = {}) {
+  const readOriginal = () => readOriginalWttOutputArchive(eventId, options);
+  if (process.env.WTT_SLIM_RECORDS_DISABLED === "1") return readOriginal();
+  const versions = getWttOriginalArchiveSignatures(eventId, options);
+  if (!versions) return readOriginal();
+  const slimFiles = getWttSlimOutputFiles(eventId, options);
+  if (!slimFiles.length) return readOriginal();
+
+  const proofDir = path.join(cacheDir, OUTPUT_ARCHIVE_PROOF_DIR);
+  const runtime = buildBundledProof ? null : readWttOutputArchiveProof(proofDir, eventId, versions.exact);
+  const bundled = !buildBundledProof && process.env.WTT_OUTPUT_IMMUTABLE_BUNDLE === "1"
+    ? readWttOutputArchiveProof(BUNDLED_OUTPUT_ARCHIVE_PROOF_DIR, eventId, versions.portable)
+    : null;
+  const runtimeSlim = new Map(runtime?.slim.map((entry) => [entry.signature, entry]));
+  const bundledSlim = new Map(bundled?.slim.map((entry) => [entry.signature, entry]));
+  const checked = (file) => runtimeSlim.get(file.exact) ?? bundledSlim.get(file.portable);
+
+  if (!buildBundledProof) {
+    for (const file of slimFiles) {
+      const entry = checked(file);
+      if (!entry?.parity || (entry.parity === "formatted" && options.verifiedSlimOutput !== "formatted")) continue;
+      const matches = await readSlimOutputCandidate(file, eventId, options);
+      if (matches && getWttOutputArchiveSignature(eventId, options) === versions.exact) {
+        const { originalInfo } = runtimeSlim.has(file.exact) ? runtime : bundled;
+        Object.defineProperty(matches, WTT_OUTPUT_ARCHIVE_INFO, { value: { ...originalInfo, kind: "slim" } });
+        return matches;
+      }
+    }
+  }
+
+  const original = await readOriginal();
+  if (!original || slimFiles.every(checked) || getWttOutputArchiveSignature(eventId, options) !== versions.exact) {
+    return original;
+  }
+  const resolvedOriginal = resolveWttOutputMatches(eventId, original);
+  const slim = [];
+  for (const file of slimFiles) {
+    const entry = checked(file);
+    const matches = entry ? null : await readSlimOutputCandidate(file, eventId, options);
+    let parity = entry?.parity ?? null;
+    if (matches) {
+      parity = compareWttOutputArchives(resolvedOriginal, resolveWttOutputMatches(eventId, matches));
+    }
+    slim.push({ signature: buildBundledProof ? file.portable : file.exact, parity });
+  }
+  if (getWttOutputArchiveSignature(eventId, options) === versions.exact) {
+    try {
+      writeWttOutputArchiveProof(buildBundledProof ? BUNDLED_OUTPUT_ARCHIVE_PROOF_DIR : proofDir, eventId, {
+        originalSignature: buildBundledProof ? versions.portable : versions.exact,
+        originalInfo: original[WTT_OUTPUT_ARCHIVE_INFO],
+        slim,
+      });
+    } catch (error) {
+      console.warn(`[wtt-output-proof] ${eventId}: ${error.message}`);
+    }
+  }
+  return original;
 }
 
 async function readWttOriginalCategories(eventId, options) {
-  const matches = await readOriginalWttOutputArchive(eventId, options);
+  const matches = options.buildBundledOutputProof
+    ? await readWttOutputArchive(eventId, options, DEFAULT_CACHE_DIR, { buildBundledProof: true })
+    : await readOriginalWttOutputArchive(eventId, options);
   if (!matches) return null;
   const seen = new Map();
   for (const match of supplementVerifiedWttResults(eventId, matches)) {
@@ -4653,9 +4795,12 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
     const { archiveDir, fallbackArchiveDir } = getWttOutputArchiveDirs(eventId, options);
     const archiveIndexPath = options.wttArchiveIndexPath || DEFAULT_WTT_ARCHIVE_INDEX_PATH;
     let archived = null;
-    const readArchive = () => options.originalWttOutput
-      ? readOriginalWttOutputArchive(eventId, options)
-      : readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir, options);
+    const readArchive = () => {
+      if (!options.originalWttOutput) return readWttArchiveWithFallback(archiveDir, eventId, fallbackArchiveDir, options);
+      return !refreshCache && options.verifiedSlimOutput
+        ? readWttOutputArchive(eventId, options, cacheDir)
+        : readOriginalWttOutputArchive(eventId, options);
+    };
     const shouldServeFinishedArchive = (candidate) => candidate && (!refreshCache ||
       // Refresh the saved original without downloading and buffering another large result set.
       candidate[WTT_OUTPUT_ARCHIVE_INFO]?.size > LARGE_WTT_OUTPUT_ARCHIVE_BYTES);
@@ -6585,13 +6730,14 @@ async function getProcessedMatches(options = {}) {
       refreshWttApi: args.refreshCache,
       skipWttArchiveWrite: args.skipWttArchiveWrite,
       originalWttOutput: args.originalWttOutput,
+      verifiedSlimOutput: args.verifiedSlimOutput,
     },
   );
   const normalized = args.source === "zennihon" || payload[WTT_OUTPUT_ARCHIVE_INFO]
     ? payload.filter(Boolean)
     : payload.map(normalizeWttMatch).filter(Boolean);
-  const resolvedNormalized = resolveKnockoutOutcomes(args.source === "wtt"
-    ? supplementVerifiedWttResults(args.event, normalized) : normalized);
+  const resolvedNormalized = args.source === "wtt"
+    ? resolveWttOutputMatches(args.event, normalized) : resolveKnockoutOutcomes(normalized);
   const translations = readTranslations(args.translations);
   const filtered = applyFilters(resolvedNormalized, args, translations);
   const rules = readRules(args.rules);
@@ -6618,6 +6764,7 @@ async function getProcessedMatches(options = {}) {
     translations,
     rules,
     jaRoundContext,
+    archiveKind: payload[WTT_OUTPUT_ARCHIVE_INFO]?.kind,
     ...(zennihonLive ? { zennihonLive: {
       status: zennihonLive.status,
       checkedAt: zennihonLive.checkedAt,
@@ -6694,6 +6841,7 @@ module.exports = {
   formatText,
   getWttEventLifecycleMeta,
   getWttCategoryArchiveSignature,
+  getWttOutputArchiveSignature,
   getWttPayloadFormat,
   getNameTranslationCandidates,
   getProcessedMatches,

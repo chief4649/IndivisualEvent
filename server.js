@@ -47,6 +47,7 @@ const {
   fetchOfficialWttCoverageMatches,
   fetchBornanEventMeta,
   getWttCategoryArchiveSignature,
+  getWttOutputArchiveSignature,
   getWttEventLifecycleMeta,
   getProcessedMatches,
   inferGender,
@@ -2681,6 +2682,8 @@ function buildOptions(searchParams) {
   const category = searchParams.get("category");
   const refreshCache = parseBoolean(searchParams.get("refreshCache"));
   const rounds = searchParams.getAll("round").map((value) => String(value || "").trim()).filter(Boolean);
+  const contains = searchParams.get("contains") || null;
+  const includeMatches = parseBoolean(searchParams.get("includeMatches"));
 
   return {
     source,
@@ -2689,7 +2692,7 @@ function buildOptions(searchParams) {
     gender: searchParams.get("gender") || null,
     discipline: searchParams.get("discipline") || null,
     round: rounds.length > 1 ? rounds : rounds[0] || null,
-    contains: searchParams.get("contains") || null,
+    contains,
     docCode: searchParams.get("docCode") || null,
     limit: toOptionalNumber(searchParams.get("limit")),
     take: toOptionalNumber(searchParams.get("take")) || undefined,
@@ -2712,6 +2715,7 @@ function buildOptions(searchParams) {
     bundledIttfSlimArchiveDir: path.join(__dirname, "ittf-records-slim"),
     wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
     originalWttOutput: source === "wtt",
+    verifiedSlimOutput: source === "wtt" ? (contains || includeMatches || format === "json" ? "full" : "formatted") : null,
     refreshCache,
     ...(source === "zennihon" && isZennihonLiveEvent(event) ? { zennihonLiveMode: "snapshot" } : {}),
     omitSetCounts: parseBoolean(searchParams.get("omitSetCounts")),
@@ -3616,6 +3620,8 @@ function buildProcessedMatchesCacheKey(options = {}) {
     event: options.event || "",
     take: options.take ?? null,
     originalWttOutput: Boolean(options.originalWttOutput),
+    verifiedSlimOutput: options.verifiedSlimOutput || null,
+    archiveSignature: options.originalWttOutput ? getWttOutputArchiveSignature(options.event, options) : null,
   });
 }
 
@@ -3641,6 +3647,7 @@ function buildBaseProcessedMatchesOptions(options = {}) {
     wttRecordResolutionCachePath: options.wttRecordResolutionCachePath || path.join(CACHE_DIR, "wtt-record-source-resolutions.json"),
     refreshCache: Boolean(options.refreshCache),
     originalWttOutput: Boolean(options.originalWttOutput),
+    verifiedSlimOutput: options.verifiedSlimOutput,
   };
 }
 
@@ -3650,6 +3657,7 @@ function compactProcessedMatchesBase(result) {
     normalized: result.normalized,
     translations: result.translations,
     rules: result.rules,
+    archiveKind: result.archiveKind,
   };
 }
 
@@ -3730,6 +3738,7 @@ function buildFilteredProcessedMatches(base, options = {}) {
     translations: base.translations,
     rules: base.rules,
     jaRoundContext: buildJaRoundContext(contextMatches),
+    archiveKind: base.archiveKind,
   };
 }
 
@@ -3825,7 +3834,7 @@ async function handleApi(requestUrl, response) {
       },
       output,
       ...(includeMatches ? { matches: result.filtered } : {}),
-    });
+    }, result.archiveKind ? { "x-wtt-output-archive": result.archiveKind } : {});
     scheduleDerivedIndexesForFinishedWttEvent(options);
   } catch (error) {
     console.error("[handleApi]", error?.stack || error);

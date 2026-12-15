@@ -49,7 +49,10 @@ async function buildEventCategoryIndex(eventId, options = {}) {
 async function buildBundledIndex() {
   const options = {
     wttArchiveDir: path.join(__dirname, "wtt-records"),
+    wttSlimArchiveDir: path.join(__dirname, "wtt-records-slim"),
     ittfArchiveDir: path.join(__dirname, "ittf-records"),
+    ittfSlimArchiveDir: path.join(__dirname, "ittf-records-slim"),
+    buildBundledOutputProof: true,
     wttArchiveIndexPath: path.join(__dirname, "wtt-archive-index.json"),
     wttDateIndexPath: path.join(__dirname, "wtt-date-index.json"),
   };

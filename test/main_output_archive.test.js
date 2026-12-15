@@ -1,11 +1,12 @@
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
+const fsSync = require("node:fs");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { getProcessedMatches } = require("../extract_individual_matches");
+const { getProcessedMatches, renderOutput } = require("../extract_individual_matches");
 
 async function makeDataDir(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "main-output-"));
@@ -34,14 +35,104 @@ test("main output ignores slim and rejects wrong-date or truncated originals", a
     wttArchiveDir: runtime, bundledWttArchiveDir: bundled, wttSlimArchiveDir: slim,
     wttDateIndexPath: dates, wttArchiveIndexPath: path.join(dir, "archive-index.json"),
   };
-  assert.deepEqual((await getProcessedMatches(options)).normalized.map((row) => row.id), ["original"]);
+  const load = () => getProcessedMatches({ ...options, verifiedSlimOutput: "formatted" });
+  assert.deepEqual((await load()).normalized.map((row) => row.id), ["original"]);
 
   const truncated = JSON.stringify([match("partial", "2024-02-03")]).slice(0, -1);
   await fs.writeFile(runtimePath, truncated);
-  assert.deepEqual((await getProcessedMatches(options)).normalized.map((row) => row.id), ["original"]);
+  assert.deepEqual((await load()).normalized.map((row) => row.id), ["original"]);
 });
 
-test("3216 categories, rounds and main output read the full original under the production heap cap", { timeout: 15000 }, async (t) => {
+test("only a verified slim snapshot can replace the original, including all team sub-matches", async (t) => {
+  const dir = await makeDataDir(t);
+  const event = "8897";
+  const archive = path.join(dir, "archive");
+  const slim = path.join(dir, "slim");
+  await Promise.all([fs.mkdir(archive), fs.mkdir(slim)]);
+  const originalPath = path.join(archive, `${event}.json`);
+  const slimPath = path.join(slim, `${event}.json`);
+  const dates = path.join(dir, "dates.json");
+  await fs.writeFile(dates, JSON.stringify({ [event]: { startDate: "2024-02-01", endDate: "2024-02-04" } }));
+  const single = (order, players, gameScores) => ({
+    order, roundKey: "final", discipline: "singles", overallScore: "3-0", gameScores,
+    competitors: [{ name: players[0], org: "JPN", irm: null }, { name: players[1], org: "FRA", irm: null }],
+  });
+  const match = {
+    id: "original", eventId: event, matchType: "team", subEventType: "Men Teams", categoryName: "Men Teams",
+    gender: "men", discipline: "teams", roundLabel: "Final", roundKey: "final", description: "Men's Teams - Final",
+    venue: "Final Arena", startDateLocal: "2024-02-03", overallScore: "3-0",
+    teams: [{ name: "Japan", org: "JPN" }, { name: "France", org: "FRA" }], competitors: [], gameScores: [],
+    singles: [
+      single(1, ["TEST A", "TEST D"], ["11-5", "11-6", "11-7"]),
+      single(2, ["TEST B", "TEST E"], ["11-8", "11-9", "11-4"]),
+      single(3, ["TEST C", "TEST F"], ["11-4", "11-6", "11-7"]),
+    ],
+  };
+  const { venue, ...compact } = structuredClone(match);
+  for (const single of compact.singles) {
+    for (const competitor of single.competitors) delete competitor.irm;
+  }
+  const save = (file, row) => fs.writeFile(file, JSON.stringify([row]));
+  await Promise.all([save(originalPath, match), save(slimPath, compact)]);
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("no network requests expected"); });
+  let originalReads = 0;
+  const createReadStream = fsSync.createReadStream;
+  t.mock.method(fsSync, "createReadStream", (file, ...args) => {
+    if (file === originalPath) originalReads += 1;
+    return createReadStream(file, ...args);
+  });
+
+  const options = {
+    source: "wtt", event, cacheDir: dir, originalWttOutput: true, ja: true,
+    wttArchiveDir: archive, wttSlimArchiveDir: slim, wttDateIndexPath: dates,
+    wttArchiveIndexPath: path.join(dir, "archive-index.json"),
+  };
+  const load = (verifiedSlimOutput = "formatted", extra = {}) => getProcessedMatches({ ...options, verifiedSlimOutput, ...extra });
+  const baseline = await load();
+  assert.equal(baseline.archiveKind, "original");
+  assert.match(renderOutput(baseline), /8,9,4/);
+  const compactResult = await load();
+  assert.equal(compactResult.archiveKind, "slim");
+  assert.equal(renderOutput(compactResult), renderOutput(baseline));
+  assert.equal(originalReads, 1);
+
+  // A venue/date filter and the structured API cannot use formatted-only proofs.
+  const venueResult = await load("full", { contains: "Final Arena" });
+  assert.equal(venueResult.archiveKind, "original");
+  assert.equal(venueResult.filtered.length, 1);
+  assert.equal(venueResult.normalized[0].venue, venue);
+
+  const missingScore = structuredClone(compact);
+  missingScore.singles[1].gameScores.pop();
+  await save(slimPath, missingScore);
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const result = await load();
+    assert.equal(result.archiveKind, "original");
+    assert.deepEqual(result.normalized[0].singles, match.singles);
+  }
+  const withDifferentIrm = structuredClone(compact);
+  withDifferentIrm.singles[0].competitors[0].irm = "W";
+  await save(slimPath, withDifferentIrm);
+  assert.equal((await load()).archiveKind, "original");
+
+  // A replacement slim needs its own proof. A replacement original invalidates even an exact proof.
+  await save(slimPath, match);
+  assert.equal((await load("full")).archiveKind, "original");
+  assert.equal((await load("full")).archiveKind, "slim");
+  const updated = structuredClone(match);
+  updated.singles[1].gameScores[2] = "11-2"; // same byte length
+  await save(originalPath, updated);
+  const updatedResult = await load();
+  assert.equal(updatedResult.archiveKind, "original");
+  assert.match(renderOutput(updatedResult), /8,9,2/);
+
+  await fs.writeFile(slimPath, "[");
+  assert.equal(renderOutput(await load()), renderOutput(updatedResult));
+  await fs.unlink(slimPath);
+  assert.equal(renderOutput(await load()), renderOutput(updatedResult));
+});
+
+test("3216 main output uses matching slim or the full original under the production heap cap", { timeout: 20000 }, async (t) => {
   const dataDir = await makeDataDir(t);
   const child = spawn(process.execPath, ["--max-old-space-size=160", "-r", "./runtime_legacy_ittf_patch.js", "-e", `
     const http = require("node:http");
@@ -57,7 +148,8 @@ test("3216 categories, rounds and main output read the full original under the p
     env: {
       ...process.env, DATA_DIR: dataDir, HOST: "127.0.0.1", PORT: "0", ADMIN_TOKEN: "", VIEWER_PASSWORD: "",
       SKIP_RUNTIME_ARCHIVE_SYNC: "1", AUTO_DERIVED_INDEX_DISABLED: "1", WTT_NIGHTLY_CRAWL_ENABLED: "0",
-      TEAM_TRANSLATIONS_BASE_URL: "", HEAD_TO_HEAD_QUERY_WORKER_WARMUP: "0",
+      TEAM_TRANSLATIONS_BASE_URL: "", HEAD_TO_HEAD_QUERY_WORKER_WARMUP: "0", PROCESSED_MATCHES_CACHE_TTL_MS: "0",
+      WTT_OUTPUT_IMMUTABLE_BUNDLE: "0", WTT_SLIM_RECORDS_DISABLED: "0",
     },
     stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
@@ -74,20 +166,26 @@ test("3216 categories, rounds and main output read the full original under the p
     const response = await fetch(`http://127.0.0.1:${port}/api/${route}?${params}`, { signal: AbortSignal.timeout(5000) });
     const data = await response.json();
     assert.equal(response.status, 200, data.error);
-    return data;
+    return { ...data, archiveKind: response.headers.get("x-wtt-output-archive") };
   };
   const { categories } = await load("categories");
   assert.deepEqual(categories.map((category) => category.value), ["Men Teams", "Women Teams"]);
   assert.ok((await load("rounds", { category: "Men Teams" })).rounds.length > 0);
   const men = await load("individual-matches", { category: "Men Teams", includeMatches: "true" });
+  assert.equal(men.archiveKind, "original");
   assert.equal(men.meta.returnedMatches, 131);
   assert.ok(men.matches.every((match) => match.categoryName === "Men Teams" && match.matchType === "team"));
   assert.equal(men.matches.reduce((count, match) => count + match.singles.length, 0), 441);
   assert.ok(men.matches.some((match) => match.singles.some((single) => single.gameScores?.length > 0)));
 
   const full = await load("individual-matches", { category: "__all__", refreshCache: "true" });
+  assert.equal(full.archiveKind, "original");
   assert.equal(full.meta.returnedMatches, 262);
   assert.match(full.output, /▼男子団体/);
   assert.match(full.output, /▼女子団体/);
+  const slim = await load("individual-matches", { category: "__all__" });
+  assert.equal(slim.archiveKind, "slim");
+  assert.deepEqual(slim.meta, full.meta);
+  assert.equal(slim.output, full.output);
   assert.equal((await fetch(`http://127.0.0.1:${port}/api/health/live`)).status, 200);
 });

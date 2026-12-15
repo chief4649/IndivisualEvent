@@ -7,6 +7,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY extract_individual_matches.js ./
 COPY event_category_index.js ./
+COPY wtt_output_archive_proof.js ./
 COPY ettu_results.js ./
 COPY dakar_results.js ./
 COPY ettu_history_registry.js ./
@@ -67,6 +68,7 @@ ENV NODE_ENV=production
 ENV HOST=0.0.0.0
 ENV PORT=3000
 ENV DATA_DIR=/data
+ENV WTT_OUTPUT_IMMUTABLE_BUNDLE=1
 
 EXPOSE 3000
 
