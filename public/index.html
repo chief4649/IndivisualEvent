@@ -949,6 +949,9 @@
       let roundRequestId = 0;
       let eventSelectionRevision = 0;
       let eventSearchRequestId = 0;
+      let eventSearchController = null;
+      let eventSearchTimer = null;
+      let eventSearchComposing = false;
       let playerSearchRequestId = 0;
       let playerRecordsRequestId = 0;
       let playerRecordsController = null;
@@ -1153,7 +1156,7 @@
               button.addEventListener("click", () => {
                 resetEventChoices();
                 form.elements.namedItem("event").value = item.event;
-                eventSearchRequestId += 1;
+                cancelEventSearch();
                 eventSearchResults.innerHTML = "";
                 setBusy(eventSearchResults, false);
                 refreshEventDependentUi();
@@ -1166,10 +1169,28 @@
           });
       }
 
+      function cancelEventSearch() {
+        eventSearchRequestId += 1;
+        eventSearchController?.abort();
+        eventSearchController = null;
+        clearTimeout(eventSearchTimer);
+        eventSearchTimer = null;
+      }
+
+      function scheduleEventSearch() {
+        cancelEventSearch();
+        eventSearchResults.replaceChildren();
+        setBusy(eventSearchResults, false);
+        if (eventSearchInput.value.trim()) {
+          eventSearchTimer = setTimeout(() => loadEventSearchResults().catch(reportBackgroundError), 170);
+        }
+      }
+
       async function loadEventSearchResults() {
+        cancelEventSearch();
         const sourceValue = form.elements.namedItem("source")?.value?.trim() || "wtt";
         const query = eventSearchInput.value.trim();
-        const requestId = ++eventSearchRequestId;
+        const requestId = eventSearchRequestId;
         if (!query) {
           eventSearchResults.innerHTML = "";
           setBusy(eventSearchResults, false);
@@ -1178,20 +1199,44 @@
 
         eventSearchResults.replaceChildren(makeLoadingStatus("大会候補を検索しています。"));
         setBusy(eventSearchResults, true);
-        try {
-          const response = await fetch(`/api/events/search?source=${encodeURIComponent(sourceValue)}&q=${encodeURIComponent(query)}`);
+        const controller = new AbortController();
+        eventSearchController = controller;
+        const base = `/api/events/search?${new URLSearchParams({ source: sourceValue, q: query })}`;
+        const fetchCandidates = async (url) => {
+          const response = await fetchWithTimeout(url, { signal: controller.signal });
           const data = await readJsonResponse(response, "大会候補の読み込みに失敗しました。");
-          if (!response.ok) {
-            throw new Error(data.error || "大会候補の読み込みに失敗しました。");
+          if (!response.ok) throw new Error(data.error || "大会候補の読み込みに失敗しました。");
+          return data;
+        };
+        let hasLocalResults = false;
+        try {
+          const data = await fetchCandidates(`${base}&localOnly=1`);
+          if (requestId !== eventSearchRequestId) return;
+          const events = data.events || [];
+          hasLocalResults = events.length > 0;
+          if (hasLocalResults || !data.needsLookup) {
+            renderEventSearchResults(events);
+            setBusy(eventSearchResults, false);
           }
-          if (requestId !== eventSearchRequestId) return;
-          renderEventSearchResults(data.events || []);
+          if (data.needsLookup) {
+            await new Promise((resolve) => setTimeout(resolve, 250));
+            if (requestId !== eventSearchRequestId) return;
+            const fullData = await fetchCandidates(base);
+            if (requestId === eventSearchRequestId) renderEventSearchResults(fullData.events || []);
+          }
         } catch (error) {
-          if (requestId !== eventSearchRequestId) return;
-          eventSearchResults.replaceChildren();
-          throw error;
+          if (requestId !== eventSearchRequestId || error.name === "AbortError") return;
+          if (hasLocalResults) {
+            console.error(error);
+          } else {
+            eventSearchResults.replaceChildren();
+            throw error;
+          }
         } finally {
-          if (requestId === eventSearchRequestId) setBusy(eventSearchResults, false);
+          if (requestId === eventSearchRequestId) {
+            eventSearchController = null;
+            setBusy(eventSearchResults, false);
+          }
         }
       }
 
@@ -2310,11 +2355,24 @@
       });
 
       eventSearchInput.addEventListener("input", () => {
-        loadEventSearchResults().catch(reportBackgroundError);
+        if (!eventSearchComposing) scheduleEventSearch();
+      });
+
+      eventSearchInput.addEventListener("compositionstart", () => {
+        eventSearchComposing = true;
+        cancelEventSearch();
+        eventSearchResults.replaceChildren();
+        setBusy(eventSearchResults, false);
+      });
+      eventSearchInput.addEventListener("compositionend", () => {
+        eventSearchComposing = false;
+        scheduleEventSearch();
       });
 
       eventSearchInput.addEventListener("focus", () => {
-        loadEventSearchResults().catch(reportBackgroundError);
+        if (eventSearchInput.value.trim() && !eventSearchResults.children.length && !eventSearchTimer && !eventSearchController) {
+          loadEventSearchResults().catch(reportBackgroundError);
+        }
       });
 
       playerSearchInput.addEventListener("input", () => {

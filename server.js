@@ -45,6 +45,7 @@ const {
   createArgs,
   fetchOfficialResultsCached,
   fetchOfficialWttCoverageMatches,
+  fetchBornanEventMeta,
   getWttCategoryArchiveSignature,
   getWttEventLifecycleMeta,
   getProcessedMatches,
@@ -1271,7 +1272,7 @@ function getParaCalendar() {
   return runtime.verifiedAt >= (bundled.verifiedAt || "") ? runtime : bundled;
 }
 
-function getIttfEventIndex() {
+function getIttfEventIndex({ paraCalendar = getParaCalendar(), includeStored = true } = {}) {
   let events = {};
   try {
     const parsed = readJsonFileSafe(ITTF_EVENT_INDEX_PATH);
@@ -1279,8 +1280,8 @@ function getIttfEventIndex() {
   } catch {
     events = {};
   }
-  for (const [id, entry] of Object.entries(getParaCalendar().events || {})) {
-    events[id] = { ...events[id], ...entry, archived: getStoredArchivedEventIds().has(id) };
+  for (const [id, entry] of Object.entries(paraCalendar.events || {})) {
+    events[id] = { ...events[id], ...entry, archived: includeStored && getStoredArchivedEventIds().has(id) };
   }
   return events;
 }
@@ -1557,6 +1558,16 @@ function readWttArchiveIndex() {
 }
 
 const STORED_ARCHIVED_EVENT_IDS_CACHE_TTL_MS = 5_000;
+const STORED_EVENT_ARCHIVE_DIRS = [...new Set([
+  WTT_ARCHIVE_DIR,
+  WTT_SLIM_ARCHIVE_DIR,
+  ITTF_ARCHIVE_DIR,
+  ITTF_SLIM_ARCHIVE_DIR,
+  BUNDLED_WTT_ARCHIVE_DIR,
+  BUNDLED_WTT_SLIM_ARCHIVE_DIR,
+  path.join(__dirname, "ittf-records"),
+  path.join(__dirname, "ittf-records-slim"),
+])];
 let storedArchivedEventIdsCache = {
   builtAt: 0,
   ids: new Set(),
@@ -1572,18 +1583,7 @@ function getStoredArchivedEventIds() {
   }
 
   const ids = new Set();
-  const archiveDirs = [
-    WTT_ARCHIVE_DIR,
-    WTT_SLIM_ARCHIVE_DIR,
-    ITTF_ARCHIVE_DIR,
-    ITTF_SLIM_ARCHIVE_DIR,
-    BUNDLED_WTT_ARCHIVE_DIR,
-    BUNDLED_WTT_SLIM_ARCHIVE_DIR,
-    path.join(__dirname, "ittf-records"),
-    path.join(__dirname, "ittf-records-slim"),
-  ];
-
-  [...new Set(archiveDirs)].forEach((archiveDir) => {
+  STORED_EVENT_ARCHIVE_DIRS.forEach((archiveDir) => {
     try {
       fs.readdirSync(archiveDir, { withFileTypes: true })
         .filter((entry) => entry.isFile() && isRecordArchiveFilename(entry.name))
@@ -1828,7 +1828,7 @@ async function runBackfill5000Job(options = {}) {
   writeBackfill5000Status(status);
 }
 
-function getMergedWttSearchEntry(eventId, entry, dateIndex, archiveIndex) {
+function getMergedWttSearchEntry(eventId, entry, dateIndex, archiveIndex, includeStored = true) {
   const dateEntry = dateIndex[String(eventId || "").trim()] || {};
   const archiveEntry = archiveIndex[String(eventId || "").trim()] || {};
   const merged = applyWttEventMetadataOverride(eventId, {
@@ -1842,7 +1842,7 @@ function getMergedWttSearchEntry(eventId, entry, dateIndex, archiveIndex) {
     archiveEntry?.archived ||
     entry?.archived ||
     dateEntry?.archived ||
-    hasStoredArchivedEvent(eventId)
+    (includeStored && hasStoredArchivedEvent(eventId))
   );
   if (archiveEntry?.source && archiveEntry.source !== "calendar") {
     merged.source = archiveEntry.source;
@@ -2274,80 +2274,31 @@ function isDateLikeSearchQuery(rawQuery, normalizedQuery) {
   return /^\d{4,8}$/.test(normalized);
 }
 
-function matchesSearchQuery(eventId, eventName, query, extraValues = []) {
-  const rawQuery = String(query || "").trim();
-  const normalizedQuery = normalizeSearchText(query);
-  if (!normalizedQuery) {
-    return true;
-  }
-
-  const normalizedEventId = String(eventId || "").trim().toLowerCase();
-  const normalizedName = normalizeSearchText(eventName);
-  const normalizedExtraValues = extraValues
-    .map((value) => normalizeSearchText(value))
-    .filter(Boolean);
-  const normalizedExtras = normalizedExtraValues.join(" ");
-  const isDateLikeQuery = isDateLikeSearchQuery(rawQuery, normalizedQuery);
-  if (isDateLikeQuery) {
-    return normalizedEventId === normalizedQuery || normalizedExtraValues.some((value) => value === normalizedQuery);
-  }
-
-  const haystack = `${normalizedEventId} ${normalizedName} ${normalizedExtras}`.trim();
-  if (haystack.includes(normalizedQuery)) {
-    return true;
-  }
-
-  const haystackTokens = new Set(haystack.split(/\s+/).filter(Boolean));
-  const haystackTokenList = [...haystackTokens];
-  const queryTokens = normalizedQuery.split(/\s+/).filter(Boolean);
-  const isDirectEventIdQuery = /^\d+$/.test(normalizedQuery);
-  if (queryTokens.length === 0) {
-    return true;
-  }
-
-  return queryTokens.every((token) => {
-    if (isDirectEventIdQuery && /^\d+$/.test(token)) {
-      return normalizedEventId.includes(token) || haystackTokens.has(token);
-    }
-    return normalizedEventId.includes(token) || haystackTokenList.some((value) => value.includes(token));
-  });
+function prepareEventSearchTerms(eventId, eventName, dateValues = []) {
+  const id = String(eventId || "").trim().toLowerCase();
+  const name = normalizeSearchText(eventName);
+  const dates = dateValues.map(normalizeSearchText).filter(Boolean);
+  const text = `${id} ${name} ${dates.join(" ")}`.trim();
+  return { id, name, dates, text, tokens: text.split(/\s+/).filter(Boolean) };
 }
 
-function getSearchQueryScore(eventId, eventName, query, extraValues = []) {
-  const rawQuery = String(query || "").trim();
-  const normalizedQuery = normalizeSearchText(query);
-  if (!normalizedQuery) {
-    return 0;
-  }
+function prepareEventSearchQuery(query) {
+  const text = normalizeSearchText(query);
+  return { text, tokens: text.split(/\s+/).filter(Boolean), dateLike: isDateLikeSearchQuery(query, text), numeric: /^\d+$/.test(text) };
+}
 
-  const normalizedEventId = String(eventId || "").trim().toLowerCase();
-  const normalizedName = normalizeSearchText(eventName);
-  const normalizedExtraValues = extraValues
-    .map((value) => normalizeSearchText(value))
-    .filter(Boolean);
-  const isDateLikeQuery = isDateLikeSearchQuery(rawQuery, normalizedQuery);
-  if (isDateLikeQuery) {
-    if (normalizedEventId === normalizedQuery) return 0;
-    if (normalizedExtraValues.some((value) => value === normalizedQuery)) return 1;
-    return 99;
-  }
-
-  const haystack = `${normalizedEventId} ${normalizedName} ${normalizedExtraValues.join(" ")}`.trim();
-  const queryTokens = normalizedQuery.split(/\s+/).filter(Boolean);
-  if (normalizedEventId === normalizedQuery) return 0;
-  if (/^\d+$/.test(normalizedQuery) && normalizedEventId.includes(normalizedQuery)) return 1;
-  if (normalizedName === normalizedQuery) return 2;
-  if (normalizedName.includes(normalizedQuery)) return 3;
-  if (haystack.includes(normalizedQuery)) return 4;
-
-  const haystackTokens = haystack.split(/\s+/).filter(Boolean);
-  if (queryTokens.length > 0 && queryTokens.every((token) => haystackTokens.includes(token))) {
-    return 5;
-  }
-  if (queryTokens.length > 0 && queryTokens.every((token) => haystackTokens.some((value) => value.includes(token)))) {
-    return 6;
-  }
-  return 99;
+function rankEventSearchMatch(terms, query) {
+  const { text, tokens, dateLike, numeric } = query;
+  if (!text || terms.id === text) return 0;
+  if (dateLike) return terms.dates.includes(text) ? 1 : null;
+  if (numeric && terms.id.includes(text)) return 1;
+  if (terms.name === text) return 2;
+  if (terms.name.includes(text)) return 3;
+  if (terms.text.includes(text)) return 4;
+  if (numeric) return null;
+  if (tokens.every((token) => terms.tokens.includes(token))) return 5;
+  if (tokens.every((token) => terms.id.includes(token) || terms.tokens.some((value) => value.includes(token)))) return 6;
+  return null;
 }
 
 function compareSearchEventsByRecency(left, right) {
@@ -2378,20 +2329,6 @@ function compareSearchEventsByRecency(left, right) {
   return String(right?.event || "").localeCompare(String(left?.event || ""), "en", { numeric: true });
 }
 
-function compareSearchEventsForQuery(left, right, query) {
-  const normalizedQuery = normalizeSearchText(query);
-  if (!normalizedQuery || isDateLikeSearchQuery(query, normalizedQuery)) {
-    return compareSearchEvents(left, right);
-  }
-
-  const leftScore = getSearchQueryScore(left.event, left.eventName, query, left.searchValues || []);
-  const rightScore = getSearchQueryScore(right.event, right.eventName, query, right.searchValues || []);
-  if (leftScore !== rightScore) {
-    return leftScore - rightScore;
-  }
-  return compareSearchEventsByRecency(left, right);
-}
-
 function dedupeWttSearchEventsByResolvedId(events) {
   const byResolvedId = new Map();
   (Array.isArray(events) ? events : []).forEach((event) => {
@@ -2412,32 +2349,20 @@ function dedupeWttSearchEventsByResolvedId(events) {
   return [...byResolvedId.values()];
 }
 
-function buildSearchableEvents(source, query) {
-  const normalizedSource = normalizeSource(source);
+const EVENT_SEARCH_CATALOG_PATHS = [...new Set([
+  EVENT_NAMES_PATH, WTT_SEARCH_INDEX_PATH, WTT_DATE_INDEX_PATH, WTT_ARCHIVE_INDEX_PATH, ITTF_EVENT_INDEX_PATH,
+  path.join(__dirname, "ittf-para-calendar.json"), path.join(DATA_DIR, "ittf-para-calendar.json"),
+])];
+let wttEventSearchCatalog = null;
+
+function getWttEventSearchCatalog() {
+  const signature = EVENT_SEARCH_CATALOG_PATHS.map(getPathStatToken).join("|");
+  if (wttEventSearchCatalog?.signature === signature) return wttEventSearchCatalog.events;
+
   const eventNames = getEventNamesMap();
-  const results = [];
-
-  if (normalizedSource === "zennihon") {
-    const zennihonEvents = eventNames.zennihon || {};
-    Object.entries(zennihonEvents).forEach(([eventId, eventName]) => {
-      if (matchesSearchQuery(eventId, eventName, query)) {
-        results.push({
-          source: normalizedSource,
-          event: eventId,
-          eventName,
-          eventUrl: getEventUrl(normalizedSource, eventId),
-          dateLabel: "",
-          archived: true,
-          status: "finished",
-        });
-      }
-    });
-
-    return results.sort((left, right) => Number(right.event) - Number(left.event));
-  }
-
   const searchIndex = readWttSearchIndex();
-  const ittfEventIndex = getIttfEventIndex();
+  const paraCalendar = getParaCalendar();
+  const ittfEventIndex = getIttfEventIndex({ paraCalendar, includeStored: false });
   const dateIndex = readWttDateIndex(WTT_DATE_INDEX_PATH);
   const archiveIndex = readWttArchiveIndex();
   const indexedEventIds = new Set([
@@ -2447,54 +2372,84 @@ function buildSearchableEvents(source, query) {
     ...Object.keys(ittfEventIndex || {}),
   ]);
 
-  indexedEventIds.forEach((eventId) => {
+  const events = [];
+  for (const eventId of indexedEventIds) {
     const mergedEntry = getMergedWttSearchEntry(
       eventId,
       searchIndex[eventId],
       dateIndex,
       archiveIndex,
+      false,
     );
     if (ittfEventIndex[eventId]) {
       Object.assign(mergedEntry, ittfEventIndex[eventId], { source: "ittf" });
     }
     const name = String(mergedEntry?.eventName || mergedEntry?.title || eventNames[eventId] || "");
-    const dateLabel = formatDateRange(mergedEntry?.startDate, mergedEntry?.endDate);
-    const searchValues = buildDateSearchValues(mergedEntry?.startDate, mergedEntry?.endDate, dateLabel);
-    if (!shouldDisplayWttSearchEntry(name)) {
-      return;
-    }
-    if (
-      matchesSearchQuery(eventId, name, query, searchValues)
-    ) {
-      results.push({
-        source: normalizedSource,
-        event: eventId,
-        eventName: name,
-        eventUrl: getWttEventUrl(eventId, mergedEntry?.source, name),
-        startDate: mergedEntry?.startDate || null,
-        endDate: mergedEntry?.endDate || null,
-        dateLabel,
-        archived: Boolean(mergedEntry?.archived),
-        status: resolveLifecycleStatus(
-          mergedEntry?.startDate,
-          mergedEntry?.endDate,
-          mergedEntry?.status || "unknown",
-          name,
-        ),
-        series: mergedEntry?.series || classifyWttSeries(name),
-        governingBody: /^TTE\d+$/i.test(eventId) || mergedEntry?.source === "ittf"
-          ? "ITTF"
-          : classifyWttGoverningBody(name),
-        searchValues,
-      });
-    }
-  });
+    if (!shouldDisplayWttSearchEntry(name)) continue;
+    const startDate = mergedEntry.startDate || null;
+    const endDate = mergedEntry.endDate || null;
+    const dateLabel = formatDateRange(startDate, endDate);
+    events.push({
+      event: eventId,
+      eventName: name,
+      sourceHint: mergedEntry.source,
+      startDate,
+      endDate,
+      dateLabel,
+      archived: Boolean(mergedEntry.archived),
+      status: mergedEntry.status || "unknown",
+      series: mergedEntry.series || classifyWttSeries(name),
+      governingBody: /^TTE\d+$/i.test(eventId) || mergedEntry.source === "ittf" ? "ITTF" : classifyWttGoverningBody(name),
+      terms: prepareEventSearchTerms(eventId, name, buildDateSearchValues(startDate, endDate, dateLabel)),
+      paraEvent: Object.hasOwn(paraCalendar.events || {}, eventId),
+    });
+  }
+  wttEventSearchCatalog = { signature, events };
+  return events;
+}
 
-  return dedupeWttSearchEventsByResolvedId(
-    results.sort((left, right) => compareSearchEventsForQuery(left, right, query)),
-  )
-    .slice(0, 50)
-    .map(({ searchValues, ...event }) => event);
+function hasEventSearchArchive(eventId, exactOnly) {
+  const alternate = /^TTE\d+$/i.test(eventId) ? eventId.slice(3) : `TTE${eventId}`;
+  const ids = (exactOnly ? [eventId] : [eventId, alternate]).filter(isRecordEventId);
+  return ids.some((id) => STORED_EVENT_ARCHIVE_DIRS.some((dir) => {
+    try {
+      const stat = fs.lstatSync(path.join(dir, `${id}.json`), { throwIfNoEntry: false });
+      return stat?.isFile() && stat.size > 4;
+    } catch {
+      return false;
+    }
+  }));
+}
+
+function buildSearchableEvents(source, query, { includeLinks = true } = {}) {
+  const normalizedSource = normalizeSource(source);
+  const prepared = prepareEventSearchQuery(query);
+  if (normalizedSource === "zennihon") {
+    return Object.entries(getEventNamesMap().zennihon || {})
+      .filter(([id, name]) => rankEventSearchMatch(prepareEventSearchTerms(id, name), prepared) !== null)
+      .map(([event, eventName]) => ({
+        source: normalizedSource, event, eventName, eventUrl: getEventUrl(normalizedSource, event),
+        dateLabel: "", archived: true, status: "finished",
+      }))
+      .sort((left, right) => Number(right.event) - Number(left.event));
+  }
+
+  const results = [];
+  for (const entry of getWttEventSearchCatalog()) {
+    const rank = rankEventSearchMatch(entry.terms, prepared);
+    if (rank !== null) results.push({ ...entry, rank });
+  }
+  results.sort(!prepared.text || prepared.dateLike
+    ? compareSearchEvents
+    : (left, right) => left.rank - right.rank || compareSearchEventsByRecency(left, right));
+
+  return dedupeWttSearchEventsByResolvedId(results).slice(0, 50).map(({ rank, terms, sourceHint, paraEvent, ...entry }) => ({
+    ...entry,
+    source: normalizedSource,
+    archived: entry.archived || hasEventSearchArchive(entry.event, paraEvent),
+    status: resolveLifecycleStatus(entry.startDate, entry.endDate, entry.status, entry.eventName),
+    ...(includeLinks ? { eventUrl: getWttEventUrl(entry.event, sourceHint, entry.eventName) } : {}),
+  }));
 }
 
 function classifyWttSeries(eventName) {
@@ -2558,72 +2513,38 @@ function shouldDisplayWttSearchEntry(eventName) {
   return !/\btest\b|\bsimulation\b/i.test(text);
 }
 
-function inferFinishedFromPayload(payload) {
-  if (!Array.isArray(payload) || payload.length === 0) {
-    return false;
-  }
-
-  const categoryToHasOfficialFinal = new Map();
-  payload.forEach((match) => {
-    const categoryName = String(match?.categoryName || match?.subEventType || "").trim();
-    if (!categoryName) {
-      return;
-    }
-    if (!categoryToHasOfficialFinal.has(categoryName)) {
-      categoryToHasOfficialFinal.set(categoryName, false);
-    }
-    const roundKey = String(match?.roundKey || "").trim().toLowerCase();
-    const roundLabel = String(match?.roundLabel || "").trim().toLowerCase();
-    const status = String(match?.resultStatus || "").trim().toUpperCase();
-    if ((roundKey === "final" || roundLabel === "final") && status === "OFFICIAL") {
-      categoryToHasOfficialFinal.set(categoryName, true);
-    }
-  });
-
-  return categoryToHasOfficialFinal.size > 0 && Array.from(categoryToHasOfficialFinal.values()).every(Boolean);
-}
-
 async function discoverWttSearchEvent(eventId) {
   const normalizedId = String(eventId || "").trim();
   if (!/^\d+$/.test(normalizedId)) {
     return null;
   }
 
-  const payload = await fetchOfficialResultsCached("wtt", normalizedId, 50, CACHE_DIR, false, {
-    wttArchiveDir: WTT_ARCHIVE_DIR,
-    wttSlimArchiveDir: WTT_SLIM_ARCHIVE_DIR,
-    ittfArchiveDir: ITTF_ARCHIVE_DIR,
-    ittfSlimArchiveDir: ITTF_SLIM_ARCHIVE_DIR,
-    bundledWttArchiveDir: BUNDLED_WTT_ARCHIVE_DIR,
-    bundledWttSlimArchiveDir: BUNDLED_WTT_SLIM_ARCHIVE_DIR,
-    bundledIttfArchiveDir: path.join(__dirname, "ittf-records"),
-    bundledIttfSlimArchiveDir: path.join(__dirname, "ittf-records-slim"),
-    wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
-    wttDateIndexPath: WTT_DATE_INDEX_PATH,
+  // Discover the event itself, not its results; upcoming events have no matches yet.
+  const meta = await fetchEventMeta(normalizedId, "wtt").catch(async (error) => {
+    const ittf = await fetchBornanEventMeta(normalizedId, { timeoutMs: 4000 }).catch(() => null);
+    if (ittf?.title) {
+      return { ...ittf, eventName: ittf.title, status: ittf.isFinished ? "finished" : "unknown" };
+    }
+    if (/Failed to fetch event name: (?:404|410)\b/.test(error.message)) return null;
+    throw error;
   });
-  if (!Array.isArray(payload) || payload.length === 0) {
-    return null;
-  }
-
-  const meta = await fetchEventMeta(normalizedId, "wtt");
   const eventName = String(meta?.eventName || "").trim();
   if (!shouldDisplayWttSearchEntry(eventName)) {
     return null;
   }
-  const inferredFinished = Boolean(meta?.status === "finished" || meta?.archived) || inferFinishedFromPayload(payload);
   return {
     source: "wtt",
     event: normalizedId,
     eventName,
-    eventUrl: meta?.eventUrl || getWttEventUrl(normalizedId, "", eventName),
+    eventUrl: meta?.eventUrl || getWttEventUrl(normalizedId, meta?.source, eventName),
     startDate: meta?.startDate || null,
     endDate: meta?.endDate || null,
-    dateLabel: meta?.dateLabel || "",
+    dateLabel: meta?.dateLabel || formatDateRange(meta?.startDate, meta?.endDate),
     archived: Boolean(meta?.archived),
     status: resolveLifecycleStatus(
       meta?.startDate,
       meta?.endDate,
-      inferredFinished ? "finished" : (meta?.status || "unknown"),
+      meta?.archived ? "finished" : (meta?.status || "unknown"),
       eventName,
     ),
     series: classifyWttSeries(eventName),
@@ -4008,28 +3929,24 @@ async function handleEventSearchApi(requestUrl, response) {
     const searchParams = requestUrl.searchParams;
     const source = normalizeSource(searchParams.get("source") || "wtt");
     const query = String(searchParams.get("q") || "").trim();
-    let results = buildSearchableEvents(source, query);
-
-    if (source === "wtt" && /^\d+$/.test(query)) {
-      results = await Promise.all(results.map(async (item) => {
-        if (item.event !== query || item.dateLabel) {
-          return item;
-        }
+    const localOnly = parseBoolean(searchParams.get("localOnly"));
+    const results = buildSearchableEvents(source, query, { includeLinks: !localOnly });
+    const exactIndex = results.findIndex((item) => item.event === query);
+    const needsLookup = source === "wtt" && /^\d+$/.test(query) && !results[exactIndex]?.dateLabel;
+    if (needsLookup && !localOnly) {
+      if (exactIndex < 0) {
+        const discovered = await discoverWttSearchEvent(query);
+        if (discovered) results.unshift(discovered);
+      } else {
+        const item = results[exactIndex];
         const meta = await fetchEventMeta(item.event, source);
-        return {
+        results[exactIndex] = {
           ...item,
           startDate: meta.startDate || item.startDate || null,
           endDate: meta.endDate || item.endDate || null,
           dateLabel: meta.dateLabel || item.dateLabel || "",
           status: meta.status || item.status,
         };
-      }));
-    }
-
-    if (source === "wtt" && /^\d+$/.test(query) && !results.some((item) => item.event === query)) {
-      const discovered = await discoverWttSearchEvent(query);
-      if (discovered) {
-        results = [discovered, ...results];
       }
     }
 
@@ -4037,6 +3954,7 @@ async function handleEventSearchApi(requestUrl, response) {
       source,
       query,
       events: results.slice(0, 50),
+      ...(localOnly ? { needsLookup } : {}),
     });
   } catch (error) {
     sendJson(response, 500, {

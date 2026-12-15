@@ -3211,8 +3211,8 @@ async function fetchAsianGames2026OfficialResults(eventId, config = {}) {
   return [...deduped.values()];
 }
 
-async function fetchBornanEventMeta(eventId) {
-  const resolved = await fetchBornanChamp(eventId);
+async function fetchBornanEventMeta(eventId, options = {}) {
+  const resolved = await fetchBornanChamp(eventId, options);
   const champ = resolved?.champ;
   if (!champ) {
     return null;

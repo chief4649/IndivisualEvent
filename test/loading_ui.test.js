@@ -18,6 +18,7 @@ function element() {
     removeAttribute(key) { attributes.delete(key); },
     addEventListener(event, callback) { listeners.set(event, callback); },
     click() { return listeners.get("click")?.(); },
+    dispatch(event) { return listeners.get(event)?.(); },
     querySelectorAll() { return []; },
   };
   node.classList = {
@@ -96,12 +97,13 @@ test("switching events clears output and ignores the previous event response", a
 test("outdated event search cannot clear a newer spinner or repopulate cleared input", async () => {
   const {get, context, run} = setup();
   const pending = [];
-  context.fetch = () => { const item = deferred(); pending.push(item); return item.promise; };
+  context.fetch = (_url, {signal}) => { const item = deferred(); pending.push({...item, signal}); return item.promise; };
   context.readJsonResponse = async () => ({events: []});
   get("event-search-input").value = "old";
   const old = run("loadEventSearchResults()");
   get("event-search-input").value = "new";
   const newer = run("loadEventSearchResults()");
+  assert.equal(pending[0].signal.aborted, true);
   pending[0].resolve({ok: true}); await old;
   assert.equal(get("event-search-results").getAttribute("aria-busy"), "true");
   get("event-search-input").value = "";
@@ -109,6 +111,56 @@ test("outdated event search cannot clear a newer spinner or repopulate cleared i
   pending[1].resolve({ok: true}); await newer;
   assert.notEqual(get("event-search-results").getAttribute("aria-busy"), "true");
   assert.equal(get("event-search-results").children.length, 0);
+});
+
+test("event search renders local candidates before delayed official lookup", async () => {
+  const {get, context, run} = setup();
+  const pending = deferred();
+  const started = deferred();
+  const urls = [];
+  context.fetch = (url) => {
+    urls.push(url);
+    if (urls.length === 1) return Promise.resolve({ok: true, status: 200});
+    started.resolve();
+    return pending.promise;
+  };
+  context.readJsonResponse = async (response) => response.status === 200
+    ? {events: [{event: "Local"}], needsLookup: true}
+    : {events: [{event: "Official"}]};
+  get("event-search-input").value = "1234";
+  const request = run("loadEventSearchResults()");
+  await started.promise;
+  const firstCandidate = () => get("event-search-results").children[0].children[1].children[0].textContent;
+  assert.match(firstCandidate(), /Local/);
+  assert.equal(get("event-search-results").getAttribute("aria-busy"), "false");
+  assert.equal(urls.length, 2);
+  assert.match(urls[0], /q=1234&localOnly=1/);
+  assert.match(urls[1], /q=1234$/);
+  pending.resolve({ok: true, status: 201});
+  await request;
+  assert.match(firstCandidate(), /Official/);
+});
+
+test("event search waits for Japanese composition and sends only the final typed query", async () => {
+  const {get, context} = setup();
+  const timers = new Map();
+  const urls = [];
+  let next = 0;
+  context.setTimeout = (callback) => { timers.set(++next, callback); return next; };
+  context.clearTimeout = (id) => timers.delete(id);
+  context.fetchWithTimeout = async (url) => { urls.push(url); return {ok: true}; };
+  context.readJsonResponse = async () => ({events: []});
+  const input = get("event-search-input");
+  input.dispatch("compositionstart");
+  input.value = "北";
+  input.dispatch("input");
+  assert.equal(timers.size, 0);
+  input.dispatch("compositionend");
+  input.value = "北米";
+  input.dispatch("input");
+  assert.equal(timers.size, 1);
+  await Array.from(timers.values())[0]();
+  assert.deepEqual(urls, [`/api/events/search?source=wtt&q=${encodeURIComponent("北米")}&localOnly=1`]);
 });
 
 test("main output shows saved AJ results with a clear live refresh warning", async () => {
