@@ -2148,11 +2148,19 @@
           if (Array.isArray(data.meta?.roundOptions)) {
             setRoundOptions(data.meta.roundOptions);
           }
-          setStatus(
-            data.meta.returnedMatches === 0
-              ? "0件でした。大会前で結果 API が空の可能性があります。"
-              : `${data.meta.returnedMatches}件を読み込みました。`,
-          );
+          const count = data.meta.returnedMatches;
+          const liveStatus = data.meta?.zennihonLive?.status;
+          const liveMessage = {
+            updated: count ? `公式速報から${count}件を読み込みました。` : data.meta.fetchedMatches
+              ? "指定した条件に該当する結果はありません。" : "公式速報に掲載された結果はまだありません。",
+            partial: `速報の一部を取得できませんでした。取得済みの${count}件を表示しています。`,
+            stale: `速報を取得できませんでした。前回取得分の${count}件を表示しています。`,
+            unpublished: "公式速報ページはまだ公開されていません。",
+            unavailable: "公式速報を取得できませんでした。",
+          }[liveStatus];
+          setStatus(liveMessage || (count === 0
+            ? "0件でした。大会前で結果 API が空の可能性があります。"
+            : `${count}件を読み込みました。`));
           setMeta([
             `取得件数: ${data.meta.fetchedMatches}`,
             `表示件数: ${data.meta.returnedMatches}`,

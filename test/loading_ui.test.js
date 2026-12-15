@@ -97,6 +97,18 @@ test("outdated event search cannot clear a newer spinner or repopulate cleared i
   assert.equal(get("event-search-results").children.length, 0);
 });
 
+test("main output shows saved AJ results with a clear live refresh warning", async () => {
+  const {get, context, run} = setup();
+  context.fetch = async () => ({ok: true});
+  context.readJsonResponse = async () => ({
+    output: "saved result", meta: {returnedMatches: 1, fetchedMatches: 1, availableRounds: [], zennihonLive: {status: "stale"}},
+  });
+  await run("runQuery()");
+  assert.equal(get("output").textContent, "saved result");
+  assert.match(get("status").textContent, /速報を取得できませんでした。前回取得分/);
+  assert.equal(get("submit").disabled, false);
+});
+
 test("career loading clears on success and failure", async () => {
   const {get, context, run} = setup();
   for (const fails of [false, true]) {

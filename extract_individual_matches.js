@@ -6,6 +6,7 @@ const { getEttuHistoryEvent } = require("./ettu_history_registry");
 const { normalizeRecordEventId } = require("./record_archive_identity");
 const { resolveKnockoutOutcomes } = require("./record_knockout_outcome");
 const { supplementVerifiedWttResults } = require("./wtt_verified_result_supplements");
+const { getZennihonLiveResults, normalizeZennihonEventId } = require("./zennihon_live_results");
 
 const WTT_OFFICIAL_RESULT_URLS = [
   "https://liveeventsapi.worldtabletennis.com/api/cms/GetOfficialResult",
@@ -349,6 +350,7 @@ function normalizeSource(value) {
 function resolveEventId(source, eventId) {
   const normalizedSource = normalizeSource(source);
   const rawId = String(eventId || "").trim();
+  if (normalizedSource === "zennihon") return normalizeZennihonEventId(rawId);
   let normalizedId = rawId;
   if (normalizedSource === "wtt" && rawId) {
     try {
@@ -2556,6 +2558,20 @@ function parseZennihonShowTables(html, eventId) {
   return matches;
 }
 
+function hasZennihonPublishedWinner(value) {
+  const name = stripHtml(value || "").trim();
+  return Boolean(name && !/^(?:[-–—ー－\s]+|未定|なし)$/.test(name));
+}
+
+function parseZennihonLiveResultPage(html, eventId) {
+  const matches = parseZennihonShowTables(html, eventId).filter((match) =>
+    hasZennihonPublishedWinner(match.resultStatus?.replace(/^Winner:\s*/, "")) &&
+    match.competitors.every((competitor) => competitor.name));
+  const winnerCells = [...html.matchAll(/<td colspan="5">勝者:\s*([\s\S]*?)<\/td>/g)]
+    .filter((entry) => hasZennihonPublishedWinner(entry[1])).length;
+  return { matches, partial: winnerCells > matches.length };
+}
+
 function inferZennihonMissingRounds(matches) {
   const grouped = new Map();
 
@@ -2622,6 +2638,17 @@ function inferZennihonMissingRounds(matches) {
   }
 
   return matches;
+}
+
+function fetchZennihonLiveSnapshot(eventId, cacheDir, refresh) {
+  return getZennihonLiveResults(eventId, {
+    cacheDir,
+    refresh,
+    extractTimetablePaths: extractZennihonTimetablePaths,
+    parseTimetableQueries: parseZennihonShowQueriesFromTimetable,
+    parseResultPage: parseZennihonLiveResultPage,
+    finalizeMatches: inferZennihonMissingRounds,
+  });
 }
 
 async function fetchZennihonOfficialResults(eventId, options = {}) {
@@ -6421,6 +6448,7 @@ async function getProcessedMatches(options = {}) {
     throw new Error("--event is required");
   }
   args.event = resolveEventId(args.source, args.event);
+  if (args.source === "zennihon" && !args.event) throw new Error("全日本の年度または公式速報URLを指定してください。");
 
   let normalizedCategory = null;
   if (args.category) {
@@ -6433,7 +6461,10 @@ async function getProcessedMatches(options = {}) {
     }
   }
 
-  const payload = await fetchOfficialResultsCached(
+  const zennihonLive = args.source === "zennihon" && args.zennihonLiveMode
+    ? await fetchZennihonLiveSnapshot(args.event, args.cacheDir, args.zennihonLiveMode === "refresh")
+    : null;
+  const payload = zennihonLive ? zennihonLive.matches : await fetchOfficialResultsCached(
     args.source,
     args.event,
     args.take,
@@ -6492,6 +6523,11 @@ async function getProcessedMatches(options = {}) {
     translations,
     rules,
     jaRoundContext,
+    ...(zennihonLive ? { zennihonLive: {
+      status: zennihonLive.status,
+      checkedAt: zennihonLive.checkedAt,
+      lastCompleteAt: zennihonLive.lastCompleteAt,
+    } } : {}),
   };
 }
 

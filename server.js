@@ -32,6 +32,7 @@ const { buildMatchCoverageEntries, makeMatchCoverageEntry } = require("./match_c
 const { runNightlyMatchCoverage, selectCoverageEvents } = require("./nightly_match_coverage");
 const { createMirrorSource } = require("./local_mirror");
 const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
+const { normalizeZennihonEventId, isZennihonLiveEvent } = require("./zennihon_live_results");
 const compareNumericText = new Intl.Collator("en", { numeric: true }).compare;
 
 const {
@@ -1379,7 +1380,8 @@ function getEventUrl(source, eventId) {
   }
 
   if (normalizedSource === "zennihon") {
-    return `https://www.japantabletennis.com/AJ/result${encodeURIComponent(normalizedId)}/`;
+    const safeId = normalizeZennihonEventId(normalizedId);
+    return safeId ? `https://www.japantabletennis.com/AJ/result${encodeURIComponent(safeId)}/` : "";
   }
 
   return "";
@@ -1389,6 +1391,9 @@ function resolveEventId(source, eventId) {
   const normalizedSource = normalizeSource(source);
   const rawId = String(eventId || "").trim();
   let normalizedId = rawId;
+  if (normalizedSource === "zennihon") {
+    return normalizeZennihonEventId(rawId);
+  }
   if (normalizedSource === "wtt" && rawId) {
     try {
       const parsedUrl = new URL(rawId, "https://www.worldtabletennis.com");
@@ -2625,6 +2630,7 @@ async function fetchZennihonEventName(eventId) {
   }
 
   const response = await fetch(`https://www.japantabletennis.com/AJ/result${encodeURIComponent(normalizedId)}/`, {
+    signal: AbortSignal.timeout(4000),
     headers: {
       accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
       "user-agent": "Mozilla/5.0 (compatible; Codex/1.0)",
@@ -2667,11 +2673,15 @@ async function fetchEventName(eventId, source = "wtt") {
       setEventNameCache(cacheKey, storedName);
       return storedName;
     }
-    const eventName = normalizedSource === "zennihon"
-      ? await fetchZennihonEventName(normalizedId)
-      : "";
-    setEventNameCache(cacheKey, eventName);
-    return eventName;
+    try {
+      const eventName = normalizedSource === "zennihon" ? await fetchZennihonEventName(normalizedId) : "";
+      if (eventName) setEventNameCache(cacheKey, eventName);
+      return eventName;
+    } catch (error) {
+      // A title lookup must not overwrite the output's live-result status.
+      if (normalizedSource === "zennihon" && isZennihonLiveEvent(normalizedId)) return "";
+      throw error;
+    }
   }
 
   const localWttName = storedName || indexedName;
@@ -2738,12 +2748,13 @@ function pickFormat(searchParams) {
 function buildOptions(searchParams) {
   const format = pickFormat(searchParams);
   const source = normalizeSource(searchParams.get("source") || "wtt");
+  const event = resolveEventId(source, searchParams.get("event"));
   const refreshCache = parseBoolean(searchParams.get("refreshCache"));
   const rounds = searchParams.getAll("round").map((value) => String(value || "").trim()).filter(Boolean);
 
   return {
     source,
-    event: resolveEventId(source, searchParams.get("event")),
+    event,
     category: searchParams.get("category") || null,
     gender: searchParams.get("gender") || null,
     discipline: searchParams.get("discipline") || null,
@@ -2771,6 +2782,7 @@ function buildOptions(searchParams) {
     bundledIttfSlimArchiveDir: path.join(__dirname, "ittf-records-slim"),
     wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
     refreshCache,
+    ...(source === "zennihon" && isZennihonLiveEvent(event) ? { zennihonLiveMode: "snapshot" } : {}),
     omitSetCounts: parseBoolean(searchParams.get("omitSetCounts")),
   };
 }
@@ -3822,7 +3834,7 @@ async function getProcessedMatchesBaseCached(options = {}) {
 }
 
 async function getProcessedMatchesCached(options = {}) {
-  if (options.refreshCache) {
+  if (options.refreshCache || options.zennihonLiveMode) {
     const result = await getProcessedMatches(options);
     return stripRawPayload(result);
   }
@@ -3842,6 +3854,7 @@ async function handleApi(requestUrl, response) {
       return;
     }
 
+    if (options.zennihonLiveMode) options.zennihonLiveMode = "refresh";
     const result = await getProcessedMatchesCached(options);
     const output = renderOutput(result);
     const includeMatches = parseBoolean(requestUrl.searchParams.get("includeMatches"));
@@ -3875,6 +3888,7 @@ async function handleApi(requestUrl, response) {
         availableRounds: summarizeRounds(result.normalized),
         categoryOptions: summarizeCategories(categoryMatches),
         roundOptions: summarizeRoundOptions(roundMatches, result.rules, result.translations),
+        ...(result.zennihonLive ? { zennihonLive: result.zennihonLive } : {}),
       },
       output,
       ...(includeMatches ? { matches: result.filtered } : {}),
@@ -3912,6 +3926,7 @@ async function handleCategoriesApi(requestUrl, response) {
       bundledWttSlimArchiveDir: BUNDLED_WTT_SLIM_ARCHIVE_DIR,
       wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
       refreshCache: options.refreshCache,
+      zennihonLiveMode: options.zennihonLiveMode,
     });
 
     sendJson(response, 200, {
@@ -3952,6 +3967,7 @@ async function handleRoundsApi(requestUrl, response) {
       bundledWttSlimArchiveDir: BUNDLED_WTT_SLIM_ARCHIVE_DIR,
       wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
       refreshCache: options.refreshCache,
+      zennihonLiveMode: options.zennihonLiveMode,
     });
 
     sendJson(response, 200, {

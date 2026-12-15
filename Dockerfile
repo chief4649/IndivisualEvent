@@ -18,6 +18,7 @@ COPY archive_maintenance.js ./
 COPY import_ettu_history.js ./
 COPY update_wtt_event_indexes.js ./
 COPY export_zennihon_archives.js ./
+COPY zennihon_live_results.js ./
 COPY export_wtt_archive.js ./
 COPY crawl_wtt_archives.js ./
 COPY fetch_wtt_calendar_dates.js ./
