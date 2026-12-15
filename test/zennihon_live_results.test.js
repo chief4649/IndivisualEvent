@@ -7,7 +7,8 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { getProcessedMatches } = require("../extract_individual_matches");
+const vm = require("node:vm");
+const { getProcessedMatches, writeZennihonArchive } = require("../extract_individual_matches");
 const { buildZennihonLiveQueries, isZennihonLiveEvent, normalizeZennihonEventId } = require("../zennihon_live_results");
 
 const index = '<title>AJ</title><a href="timetable1.shtml">Day 1</a>';
@@ -118,6 +119,47 @@ test("a not-yet-published live event does not modify the archived fiscal year", 
   assert.equal(live.normalized.length, 0);
   assert.equal(requests, 1);
   assert.equal(await fs.readFile(archivePath, "utf8"), archive);
+});
+
+test("archive exports create missing years without replacing saved historical results", async (t) => {
+  const dir = await makeDataDir(t);
+  const archivePath = path.join(dir, "2025.json");
+  const original = '[{"overallScore":"3-1"}]\n';
+  const replacement = [{ overallScore: "3-0" }];
+  await fs.writeFile(archivePath, original);
+
+  writeZennihonArchive(dir, "2025", replacement);
+  assert.equal(await fs.readFile(archivePath, "utf8"), original);
+  writeZennihonArchive(dir, "2024", replacement);
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(dir, "2024.json"), "utf8")), replacement);
+});
+
+test("startup fills missing All Japan archives but does not replace an older saved file", async (t) => {
+  const root = await makeDataDir(t);
+  const dataDir = path.join(root, "data");
+  const archiveDir = path.join(dataDir, "zennihon-records");
+  const bundledDir = path.join(root, "zennihon-records");
+  await fs.mkdir(archiveDir, { recursive: true });
+  await fs.mkdir(bundledDir);
+  const archivePath = path.join(archiveDir, "2025.json");
+  await fs.writeFile(archivePath, '[{"overallScore":"3-1"}]\n');
+  await fs.utimes(archivePath, new Date(0), new Date(0));
+  await fs.writeFile(path.join(bundledDir, "2025.json"), "[]\n");
+  await fs.writeFile(path.join(bundledDir, "2024.json"), '[{"overallScore":"3-2"}]\n');
+
+  const server = await fs.readFile(path.join(__dirname, "../server.js"), "utf8");
+  const startup = server.slice(server.indexOf("function ensureDir("), server.indexOf("\nfunction validateTranslationsPayload("));
+  const otherDir = path.join(root, "unused");
+  vm.runInNewContext(`${startup}\nensureRuntimeFiles();`, {
+    fs: require("node:fs"), path, __dirname: root, SKIP_RUNTIME_ARCHIVE_SYNC: false,
+    DATA_DIR: dataDir, CACHE_DIR: otherDir, PLAYER_RECORDS_INDEX_DIR: otherDir,
+    ZENNIHON_ARCHIVE_DIR: archiveDir, WTT_ARCHIVE_DIR: otherDir, ITTF_ARCHIVE_DIR: otherDir,
+    TRANSLATIONS_PATH: otherDir, DEFAULT_TRANSLATIONS_PATH: null, RULES_PATH: otherDir, DEFAULT_RULES_PATH: null,
+    WTT_DATE_INDEX_PATH: otherDir, WTT_SEARCH_INDEX_PATH: otherDir, EVENT_NAMES_PATH: otherDir,
+    WTT_ARCHIVE_INDEX_PATH: otherDir, ITTF_EVENT_INDEX_PATH: otherDir,
+  });
+  assert.equal(await fs.readFile(archivePath, "utf8"), '[{"overallScore":"3-1"}]\n');
+  assert.equal(await fs.readFile(path.join(archiveDir, "2024.json"), "utf8"), '[{"overallScore":"3-2"}]\n');
 });
 
 test("individual-matches API checks live results on output, not on category or round reads", async (t) => {

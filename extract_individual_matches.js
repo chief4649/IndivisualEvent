@@ -1373,7 +1373,16 @@ function readZennihonArchive(archiveDir, eventId) {
 function writeZennihonArchive(archiveDir, eventId, payload) {
   const archivePath = getZennihonArchivePath(archiveDir, eventId);
   ensureDir(path.dirname(archivePath));
-  fs.writeFileSync(archivePath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  const content = JSON.stringify(payload, null, 2) + "\n";
+  if (shouldUseZennihonArchive(eventId)) {
+    try {
+      fs.writeFileSync(archivePath, content, { encoding: "utf8", flag: "wx" });
+    } catch (error) {
+      if (error.code !== "EEXIST") throw error;
+    }
+    return;
+  }
+  fs.writeFileSync(archivePath, content, "utf8");
 }
 
 function shouldUseZennihonArchive(eventId) {

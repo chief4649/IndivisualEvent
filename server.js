@@ -238,7 +238,11 @@ function ensureFileFromDefault(targetPath, sourcePath) {
     return;
   }
   ensureDir(path.dirname(targetPath));
-  fs.copyFileSync(sourcePath, targetPath);
+  try {
+    fs.copyFileSync(sourcePath, targetPath, fs.constants.COPYFILE_EXCL);
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
 }
 
 function syncFileFromDefaultIfNewer(targetPath, sourcePath) {
@@ -304,7 +308,7 @@ function ensureRuntimeFiles() {
     // Best-effort cleanup for aborted shard builds.
   }
   if (!SKIP_RUNTIME_ARCHIVE_SYNC) {
-    syncDirectoryFilesFromDefaultIfNewer(ZENNIHON_ARCHIVE_DIR, path.join(__dirname, "zennihon-records"));
+    ensureDirectoryFilesFromDefault(ZENNIHON_ARCHIVE_DIR, path.join(__dirname, "zennihon-records"));
     syncDirectoryFilesFromDefaultIfNewer(WTT_ARCHIVE_DIR, path.join(__dirname, "wtt-records"));
     syncDirectoryFilesFromDefaultIfNewer(ITTF_ARCHIVE_DIR, path.join(__dirname, "ittf-records"));
   }
