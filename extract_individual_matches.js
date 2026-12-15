@@ -79,6 +79,7 @@ const BUNDLED_OUTPUT_ARCHIVE_DIRS = new Set([
   path.join(__dirname, "ittf-records"), path.join(__dirname, "ittf-records-slim"),
 ]);
 const WTT_OUTPUT_ARCHIVE_INFO = Symbol("wtt output archive info");
+const WTT_OUTPUT_SEARCH_TEXT = Symbol("verified WTT archive search metadata");
 const LIVE_WTT_PAYLOAD_CACHE_TTL_MS = Number(process.env.LIVE_WTT_PAYLOAD_CACHE_TTL_MS || 0);
 const LIVE_WTT_PAYLOAD_CACHE_MAX_ENTRIES = Number(process.env.LIVE_WTT_PAYLOAD_CACHE_MAX_ENTRIES || 3);
 const WTT_EVENT_ID_ALIASES = {
@@ -1318,6 +1319,10 @@ function getSearchTermsForCompetitor(competitor, translations) {
   return names.filter(Boolean);
 }
 
+function getMatchSearchMetadata(match) {
+  return [match.venue, match.table, match.startDateLocal, match.startDateUtc, ...(match.searchDateTokens || [])].join(" ");
+}
+
 function buildMatchSearchText(match, translations) {
   return normalizeSearchText(
     [
@@ -1325,11 +1330,7 @@ function buildMatchSearchText(match, translations) {
       match.subEventType,
       match.roundLabel,
       match.roundKey,
-      match.venue,
-      match.table,
-      match.startDateLocal,
-      match.startDateUtc,
-      ...(match.searchDateTokens || []),
+      match[WTT_OUTPUT_SEARCH_TEXT] ?? getMatchSearchMetadata(match),
       ...match.teams.flatMap((team) => getSearchTermsForTeam(team, translations)),
       ...match.singles.flatMap((single) => getSearchTermsForSingle(single, translations)),
       ...(match.competitors || []).flatMap((competitor) => getSearchTermsForCompetitor(competitor, translations)),
@@ -1630,9 +1631,17 @@ async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_D
       if (!entry?.parity || (entry.parity === "formatted" && options.verifiedSlimOutput !== "formatted")) continue;
       const matches = await readSlimOutputCandidate(file, eventId, options);
       if (matches && getWttOutputArchiveSignature(eventId, options) === versions.exact) {
-        const { originalInfo } = runtimeSlim.has(file.exact) ? runtime : bundled;
-        Object.defineProperty(matches, WTT_OUTPUT_ARCHIVE_INFO, { value: { ...originalInfo, kind: "slim" } });
-        return matches;
+        const { originalInfo, searchText } = runtimeSlim.has(file.exact) ? runtime : bundled;
+        const resolved = resolveWttOutputMatches(eventId, matches);
+        if (entry.parity === "formatted") {
+          // The proof compares resolved rows in order. Restore only the original search inputs they omit.
+          if (searchText?.length !== resolved.length) continue;
+          resolved.forEach((match, index) => {
+            Object.defineProperty(match, WTT_OUTPUT_SEARCH_TEXT, { value: searchText[index] });
+          });
+        }
+        Object.defineProperty(resolved, WTT_OUTPUT_ARCHIVE_INFO, { value: { ...originalInfo, kind: "slim", resolved: true } });
+        return resolved;
       }
     }
   }
@@ -1658,6 +1667,7 @@ async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_D
         originalSignature: buildBundledProof ? versions.portable : versions.exact,
         originalInfo: original[WTT_OUTPUT_ARCHIVE_INFO],
         slim,
+        searchText: slim.some((entry) => entry.parity === "formatted") ? resolvedOriginal.map(getMatchSearchMetadata) : null,
       });
     } catch (error) {
       console.warn(`[wtt-output-proof] ${eventId}: ${error.message}`);
@@ -6733,11 +6743,12 @@ async function getProcessedMatches(options = {}) {
       verifiedSlimOutput: args.verifiedSlimOutput,
     },
   );
-  const normalized = args.source === "zennihon" || payload[WTT_OUTPUT_ARCHIVE_INFO]
+  const archiveInfo = payload[WTT_OUTPUT_ARCHIVE_INFO];
+  const normalized = args.source === "zennihon" || archiveInfo
     ? payload.filter(Boolean)
     : payload.map(normalizeWttMatch).filter(Boolean);
-  const resolvedNormalized = args.source === "wtt"
-    ? resolveWttOutputMatches(args.event, normalized) : resolveKnockoutOutcomes(normalized);
+  const resolvedNormalized = archiveInfo?.resolved ? normalized
+    : args.source === "wtt" ? resolveWttOutputMatches(args.event, normalized) : resolveKnockoutOutcomes(normalized);
   const translations = readTranslations(args.translations);
   const filtered = applyFilters(resolvedNormalized, args, translations);
   const rules = readRules(args.rules);
@@ -6764,7 +6775,7 @@ async function getProcessedMatches(options = {}) {
     translations,
     rules,
     jaRoundContext,
-    archiveKind: payload[WTT_OUTPUT_ARCHIVE_INFO]?.kind,
+    archiveKind: archiveInfo?.kind,
     ...(zennihonLive ? { zennihonLive: {
       status: zennihonLive.status,
       checkedAt: zennihonLive.checkedAt,

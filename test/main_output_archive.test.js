@@ -60,7 +60,8 @@ test("only a verified slim snapshot can replace the original, including all team
   const match = {
     id: "original", eventId: event, matchType: "team", subEventType: "Men Teams", categoryName: "Men Teams",
     gender: "men", discipline: "teams", roundLabel: "Final", roundKey: "final", description: "Men's Teams - Final",
-    venue: "Final Arena", startDateLocal: "2024-02-03", overallScore: "3-0",
+    venue: "Final Arena", table: "Court Two", startDateLocal: "2024-02-03",
+    searchDateTokens: ["fixture-20240203"], overallScore: "3-0",
     teams: [{ name: "Japan", org: "JPN" }, { name: "France", org: "FRA" }], competitors: [], gameScores: [],
     singles: [
       single(1, ["TEST A", "TEST D"], ["11-5", "11-6", "11-7"]),
@@ -68,7 +69,8 @@ test("only a verified slim snapshot can replace the original, including all team
       single(3, ["TEST C", "TEST F"], ["11-4", "11-6", "11-7"]),
     ],
   };
-  const { venue, ...compact } = structuredClone(match);
+  const { venue, table, searchDateTokens, ...compact } = structuredClone(match);
+  compact.venue = "Wrong Venue";
   for (const single of compact.singles) {
     for (const competitor of single.competitors) delete competitor.irm;
   }
@@ -96,11 +98,26 @@ test("only a verified slim snapshot can replace the original, including all team
   assert.equal(renderOutput(compactResult), renderOutput(baseline));
   assert.equal(originalReads, 1);
 
-  // A venue/date filter and the structured API cannot use formatted-only proofs.
-  const venueResult = await load("full", { contains: "Final Arena" });
+  const located = await load("formatted", { contains: "Final Arena Court Two fixture-20240203" });
+  assert.equal(located.archiveKind, "slim");
+  assert.equal(renderOutput(located), renderOutput(baseline));
+  const wrongVenue = await load("formatted", { contains: "Wrong Venue" });
+  assert.equal(wrongVenue.archiveKind, "slim");
+  assert.equal(wrongVenue.filtered.length, 0);
+  assert.equal(originalReads, 1);
+
+  // Structured output still needs the original fields, not only their search text.
+  const venueResult = await load("full", { contains: "Final Arena", json: true });
   assert.equal(venueResult.archiveKind, "original");
   assert.equal(venueResult.filtered.length, 1);
   assert.equal(venueResult.normalized[0].venue, venue);
+
+  const proofPath = path.join(dir, "wtt-output-archive-proofs", `${event}.json`);
+  const proof = JSON.parse(await fs.readFile(proofPath, "utf8"));
+  proof.searchText.push("A proof with the wrong number of rows");
+  await fs.writeFile(proofPath, JSON.stringify(proof));
+  assert.equal((await load("formatted", { contains: "Final Arena" })).archiveKind, "original");
+  await fs.unlink(proofPath);
 
   const missingScore = structuredClone(compact);
   missingScore.singles[1].gameScores.pop();
@@ -187,5 +204,17 @@ test("3216 main output uses matching slim or the full original under the product
   assert.equal(slim.archiveKind, "slim");
   assert.deepEqual(slim.meta, full.meta);
   assert.equal(slim.output, full.output);
+
+  const prkFilter = { category: "Men Teams", contains: "PRK" };
+  const prkSlim = await load("individual-matches", prkFilter);
+  const prkOriginal = await load("individual-matches", { ...prkFilter, refreshCache: "true" });
+  assert.equal(prkSlim.archiveKind, "slim");
+  assert.equal(prkOriginal.archiveKind, "original");
+  assert.equal(prkSlim.meta.returnedMatches, 4);
+  assert.deepEqual(prkSlim.meta, prkOriginal.meta);
+  assert.equal(prkSlim.output, prkOriginal.output);
+  const prkTeams = prkSlim.output.split(/(?=^▼男子団体)/m).filter(Boolean);
+  assert.equal(prkTeams.length, 4);
+  assert.ok(prkTeams.every((block) => /\(-?\d+(?:,-?\d+)+\)/.test(block)));
   assert.equal((await fetch(`http://127.0.0.1:${port}/api/health/live`)).status, 200);
 });

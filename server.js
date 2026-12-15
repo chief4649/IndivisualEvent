@@ -2682,7 +2682,6 @@ function buildOptions(searchParams) {
   const category = searchParams.get("category");
   const refreshCache = parseBoolean(searchParams.get("refreshCache"));
   const rounds = searchParams.getAll("round").map((value) => String(value || "").trim()).filter(Boolean);
-  const contains = searchParams.get("contains") || null;
   const includeMatches = parseBoolean(searchParams.get("includeMatches"));
 
   return {
@@ -2692,7 +2691,7 @@ function buildOptions(searchParams) {
     gender: searchParams.get("gender") || null,
     discipline: searchParams.get("discipline") || null,
     round: rounds.length > 1 ? rounds : rounds[0] || null,
-    contains,
+    contains: searchParams.get("contains") || null,
     docCode: searchParams.get("docCode") || null,
     limit: toOptionalNumber(searchParams.get("limit")),
     take: toOptionalNumber(searchParams.get("take")) || undefined,
@@ -2715,7 +2714,7 @@ function buildOptions(searchParams) {
     bundledIttfSlimArchiveDir: path.join(__dirname, "ittf-records-slim"),
     wttArchiveIndexPath: WTT_ARCHIVE_INDEX_PATH,
     originalWttOutput: source === "wtt",
-    verifiedSlimOutput: source === "wtt" ? (contains || includeMatches || format === "json" ? "full" : "formatted") : null,
+    verifiedSlimOutput: source === "wtt" ? (includeMatches || format === "json" ? "full" : "formatted") : null,
     refreshCache,
     ...(source === "zennihon" && isZennihonLiveEvent(event) ? { zennihonLiveMode: "snapshot" } : {}),
     omitSetCounts: parseBoolean(searchParams.get("omitSetCounts")),
