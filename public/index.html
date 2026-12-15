@@ -417,6 +417,52 @@
         gap: 12px;
       }
 
+      #player-record-panel {
+        overflow: visible;
+        overflow: clip;
+        scroll-margin-top: 12px;
+      }
+
+      #player-records {
+        scroll-margin-bottom: 12px;
+      }
+
+      #player-record-jumps {
+        position: sticky;
+        top: 0;
+        z-index: 2;
+      }
+
+      #player-record-jumps:not([hidden]) {
+        display: flex;
+        justify-content: flex-end;
+        gap: 4px;
+        padding: 4px 0;
+        background: #fff;
+      }
+
+      #player-record-jumps button {
+        display: grid;
+        place-items: center;
+        width: 44px;
+        height: 44px;
+        padding: 0;
+        color: inherit;
+        background: transparent;
+        border: 1px solid var(--line);
+        border-radius: 8px;
+        cursor: pointer;
+      }
+
+      #player-record-jumps button:hover {
+        background: rgba(0, 0, 0, 0.06);
+      }
+
+      #player-record-jumps svg {
+        width: 20px;
+        height: 20px;
+      }
+
       .player-record-event {
         display: grid;
         gap: 8px;
@@ -712,7 +758,7 @@
         </section>
       </section>
 
-      <details class="panel" open>
+      <details class="panel" id="player-record-panel" open>
         <summary class="admin-summary">
           <strong>戦績検索</strong>
         </summary>
@@ -724,6 +770,14 @@
           <p class="hint">英字名・日本語名のどちらでも検索できます。</p>
           <div class="player-search-results" id="player-search-results">
             <div class="player-search-empty">選手名を入力すると候補が表示されます。</div>
+          </div>
+          <div id="player-record-jumps" hidden>
+            <button type="button" id="player-records-start" aria-label="戦績の先頭へ" title="戦績の先頭へ">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 3h14"/><path d="m18 13-6-6-6 6"/><path d="M12 7v14"/></svg>
+            </button>
+            <button type="button" id="player-records-end" aria-label="戦績の末尾へ" title="戦績の末尾へ">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v14"/><path d="m6 11 6 6 6-6"/><path d="M5 21h14"/></svg>
+            </button>
           </div>
           <div class="player-records" id="player-records"></div>
         </div>
@@ -1376,6 +1430,22 @@
 
           playerRecords.appendChild(eventBox);
         });
+      }
+
+      function setupPlayerRecordJumps() {
+        if (typeof ResizeObserver !== "function") return;
+        const group = document.getElementById("player-record-jumps");
+        const startButton = document.getElementById("player-records-start");
+        const endButton = document.getElementById("player-records-end");
+        const section = document.getElementById("player-record-panel");
+        const update = () => {
+          group.hidden = playerRecords.offsetHeight <= window.innerHeight;
+        };
+        new ResizeObserver(update).observe(playerRecords);
+        window.addEventListener("resize", update);
+        startButton.addEventListener("click", () => section.scrollIntoView({ block: "start" }));
+        endButton.addEventListener("click", () => playerRecords.scrollIntoView({ block: "end" }));
+        update();
       }
 
       async function loadPlayerRecords(item, fullButton = null) {
@@ -2252,6 +2322,8 @@
         setBusy(playerRecords, false);
         loadPlayerSearchResults().catch(reportBackgroundError);
       });
+
+      setupPlayerRecordJumps();
 
       playerSearchInput.addEventListener("focus", () => {
         loadPlayerSearchResults().catch(reportBackgroundError);

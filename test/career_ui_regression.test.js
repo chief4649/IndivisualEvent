@@ -94,3 +94,46 @@ test("successful career search clears shared error and hides empty opponent org 
   assert.match(match.children[1].textContent, /GIONIS.*5/);
   assert.equal(group.children[2].children[1].textContent, "PLAYER (A)　1-3　OTHER");
 });
+
+test("career jump controls follow the result height and navigate to the career boundaries", () => {
+  const controls = { hidden: true };
+  const clicks = {};
+  const jumps = [];
+  const playerRecords = { offsetHeight: 0, scrollIntoView: ({ block }) => jumps.push(["records", block]) };
+  const window = { innerHeight: 640, addEventListener: (type, handler) => { window[type] = handler; } };
+  const elements = {
+    "player-record-jumps": controls,
+    "player-record-panel": { scrollIntoView: ({ block }) => jumps.push(["panel", block]) },
+    "player-records-start": { addEventListener: (type, handler) => { clicks.start = handler; } },
+    "player-records-end": { addEventListener: (type, handler) => { clicks.end = handler; } },
+  };
+  let onResultResize;
+  const context = vm.createContext({
+    playerRecords, window,
+    document: { getElementById: (id) => elements[id] },
+    ResizeObserver: class {
+      constructor(handler) { onResultResize = handler; }
+      observe(target) { assert.equal(target, playerRecords); }
+    },
+  });
+  vm.runInContext(readInlineFunctions("function setupPlayerRecordJumps"), context);
+  context.setupPlayerRecordJumps();
+  assert.equal(controls.hidden, true);
+
+  playerRecords.offsetHeight = 1200;
+  onResultResize();
+  assert.equal(controls.hidden, false);
+  clicks.end();
+  clicks.start();
+  assert.deepEqual(jumps, [["records", "end"], ["panel", "start"]]);
+
+  window.innerHeight = 1200;
+  window.resize();
+  assert.equal(controls.hidden, true);
+  window.innerHeight = 640;
+  window.resize();
+  assert.equal(controls.hidden, false);
+  playerRecords.offsetHeight = 0;
+  onResultResize();
+  assert.equal(controls.hidden, true);
+});
