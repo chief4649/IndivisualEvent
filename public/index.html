@@ -937,6 +937,7 @@
       const mainSubmitButton = form.querySelector('button[type="submit"]');
       const headToHeadSummary = document.getElementById("head-to-head-summary");
       const headToHeadResults = document.getElementById("head-to-head-results");
+      const eventField = form.elements.namedItem("event");
       const categorySelect = form.elements.namedItem("category");
       const genderField = form.elements.namedItem("gender");
       const disciplineField = form.elements.namedItem("discipline");
@@ -948,6 +949,8 @@
       let categoryRequestId = 0;
       let roundRequestId = 0;
       let eventSelectionRevision = 0;
+      let eventRefreshInFlight = null;
+      let pendingEventEnter = null;
       let eventSearchRequestId = 0;
       let eventSearchController = null;
       let eventSearchTimer = null;
@@ -1757,6 +1760,8 @@
         categoryRequestId += 1;
         roundRequestId += 1;
         eventSelectionRevision += 1;
+        eventRefreshInFlight = null;
+        pendingEventEnter = null;
         pendingInitialCategoryValue = "";
         pendingInitialRoundValues = new Set();
         categorySelect.value = "";
@@ -2300,9 +2305,11 @@
       function refreshEventDependentUi() {
         updateEventName();
         loadEventName().catch(reportBackgroundError);
-        return loadCategories().catch((error) => {
-          reportBackgroundError(error);
+        const refresh = loadCategories().catch(reportBackgroundError).finally(() => {
+          if (eventRefreshInFlight === refresh) eventRefreshInFlight = null;
         });
+        eventRefreshInFlight = refresh;
+        return refresh;
       }
 
       async function initializeFromUrl() {
@@ -2338,13 +2345,44 @@
         }, 250);
       }
 
-      form.elements.namedItem("event").addEventListener("input", () => {
+      eventField.addEventListener("input", () => {
         resetEventChoices();
         refreshEventNameImmediately();
         scheduleEventDependentUiRefresh();
       });
 
-      form.elements.namedItem("event").addEventListener("change", () => {
+      eventField.addEventListener("keydown", async (event) => {
+        if (event.key !== "Enter" || event.isComposing || event.keyCode === 229 ||
+            (form.elements.namedItem("source").value || "wtt") !== "wtt" || !/^(?:TTE)?\d+$/i.test(eventField.value.trim())) return;
+        const revision = eventSelectionRevision;
+        if (pendingEventEnter === revision) { event.preventDefault(); return; }
+
+        const eventCategories = () => Array.from(categorySelect.options).filter((option) =>
+          !option.disabled && option.value && option.value !== "__all__");
+        let choices = eventCategories();
+        if (categorySelect.value || choices.length > 1) return;
+
+        event.preventDefault();
+        pendingEventEnter = revision;
+        try {
+          if (!choices.length) {
+            clearTimeout(eventRefreshTimer);
+            await (eventRefreshInFlight || refreshEventDependentUi());
+            if (revision !== eventSelectionRevision) return;
+            choices = eventCategories();
+          }
+          if (!categorySelect.value && choices.length === 1) {
+            categorySelect.value = choices[0].value;
+            await runQuery();
+          } else if (!categorySelect.value && choices.length > 1) {
+            categorySelect.reportValidity();
+          }
+        } finally {
+          if (pendingEventEnter === revision) pendingEventEnter = null;
+        }
+      });
+
+      eventField.addEventListener("change", () => {
         refreshEventNameImmediately();
       });
 

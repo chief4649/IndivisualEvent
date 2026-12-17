@@ -18,7 +18,8 @@ function element() {
     removeAttribute(key) { attributes.delete(key); },
     addEventListener(event, callback) { listeners.set(event, callback); },
     click() { return listeners.get("click")?.(); },
-    dispatch(event) { return listeners.get(event)?.(); },
+    dispatch(event, ...args) { return listeners.get(event)?.(...args); },
+    get options() { return this.children; },
     querySelectorAll() { return []; },
   };
   node.classList = {
@@ -92,6 +93,69 @@ test("switching events clears output and ignores the previous event response", a
   assert.equal(get("output").textContent, "ここに整形結果が表示されます。");
   assert.equal(get("field:category").value, "");
   assert.equal(get("submit").disabled, false);
+});
+
+test("Enter on a single-category event submits once, even before the category response arrives", async () => {
+  for (const alreadyLoading of [false, true]) {
+    const { get, context, run } = setup();
+    const categories = deferred();
+    const urls = [];
+    const eventField = get("field:event");
+    const category = get("field:category");
+    let prevented = 0;
+    const key = { key: "Enter", preventDefault() { prevented += 1; } };
+    context.loadEventName = async () => {};
+    context.FormData = class extends Map { constructor() { super([["event", eventField.value], ["category", category.value]]); } };
+    context.fetch = (url) => {
+      urls.push(url);
+      return url.startsWith("/api/categories?") ? categories.promise
+        : Promise.resolve({ ok: true, data: { output: "team score", meta: { returnedMatches: 106, fetchedMatches: 106, availableRounds: [] } } });
+    };
+    context.readJsonResponse = async (response) => response.data;
+    eventField.value = "3378";
+    eventField.dispatch("input");
+    if (alreadyLoading) void run("refreshEventDependentUi()");
+    const enter = eventField.dispatch("keydown", key);
+    await eventField.dispatch("keydown", key);
+    assert.equal(prevented, 2);
+    assert.deepEqual(urls, ["/api/categories?source=wtt&event=3378"]);
+
+    categories.resolve({ ok: true, data: { categories: [{ value: "Mixed Teams", label: "Mixed Teams" }] } });
+    await enter;
+    assert.equal(category.value, "Mixed Teams");
+    assert.deepEqual(urls, ["/api/categories?source=wtt&event=3378", "/api/individual-matches?event=3378&category=Mixed+Teams"]);
+    assert.equal(get("output").textContent, "team score");
+  }
+});
+
+test("Enter does not choose all categories or submit for an event that was replaced while loading", async () => {
+  for (const switched of [false, true]) {
+    const { get, context, run } = setup();
+    const categories = deferred();
+    const eventField = get("field:event");
+    const category = get("field:category");
+    let validationCalls = 0;
+    category.reportValidity = () => { validationCalls += 1; };
+    context.loadEventName = async () => {};
+    context.fetch = (url) => {
+      assert.match(url, /^\/api\/categories\?/);
+      return categories.promise;
+    };
+    context.readJsonResponse = async (response) => response.data;
+    eventField.value = "3216";
+    eventField.dispatch("input");
+    const enter = eventField.dispatch("keydown", { key: "Enter", preventDefault() {} });
+    if (switched) {
+      eventField.value = "other";
+      run("resetEventChoices()");
+    }
+    categories.resolve({ ok: true, data: { categories: [
+      { value: "Men Teams", label: "Men Teams" }, { value: "Women Teams", label: "Women Teams" },
+    ] } });
+    await enter;
+    assert.equal(category.value, "");
+    assert.equal(validationCalls, switched ? 0 : 1);
+  }
 });
 
 test("outdated event search cannot clear a newer spinner or repopulate cleared input", async () => {
