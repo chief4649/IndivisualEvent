@@ -28,6 +28,7 @@ const {
 const { isPlayerRecordDoublesMatch } = require("./player_record_display_filters");
 const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerifiedUnplayedTeamSlot } = require("./player_record_verified_sources");
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
+const { createIsolatedMatchOutputRunner } = require("./isolated_match_output");
 const { buildMatchCoverageEntries, makeMatchCoverageEntry } = require("./match_coverage_audit");
 const { runNightlyMatchCoverage, selectCoverageEvents } = require("./nightly_match_coverage");
 const { createMirrorSource } = require("./local_mirror");
@@ -47,6 +48,7 @@ const {
   fetchOfficialWttCoverageMatches,
   fetchBornanEventMeta,
   getWttCategoryArchiveSignature,
+  getWttOriginalDataRevision,
   getWttOutputArchiveSignature,
   getWttEventLifecycleMeta,
   getProcessedMatches,
@@ -67,6 +69,10 @@ const {
 } = require("./extract_individual_matches");
 const HOST = process.env.HOST || "0.0.0.0";
 const PORT = Number(process.env.PORT || 3000);
+const MATCH_OUTPUT_API_PATHS = new Set(["/api/individual-matches", "/api/categories", "/api/rounds"]);
+const runIsolatedMatchOutput = createIsolatedMatchOutputRunner({ entryPath: __filename, cwd: __dirname });
+let isolatedMatchOutputLease = null;
+let activeDerivedIndexProcesses = 0;
 const PUBLIC_DIR = path.join(__dirname, "public");
 const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
 const localMirrorSource = createMirrorSource({ dataDir: DATA_DIR, bundledDir: __dirname });
@@ -632,6 +638,7 @@ function buildHealthPayloadUncached() {
       },
       headToHeadBuildRunning: Boolean(headToHeadIndexBuildProcess),
       derivedIndexBuilds: [...autoDerivedIndexBuilds],
+      isolatedMatchOutputRunning: Boolean(isolatedMatchOutputLease),
       startupHeadToHeadReconcile: HEAD_TO_HEAD_STARTUP_RECONCILE_ENABLED,
       h2hQueryWorkerReady: !HEAD_TO_HEAD_QUERY_WORKER_WARMUP || headToHeadQueryWorkerReady,
       h2hQueryJobs: {
@@ -2906,10 +2913,10 @@ function handleAdminWttCrawlStart(request, response) {
     return true;
   }
 
-  if (headToHeadIndexBuildProcess || autoDerivedIndexBuilds.size > 0
+  if (isolatedMatchOutputLease || headToHeadIndexBuildProcess || autoDerivedIndexBuilds.size > 0
     || playerRecordCandidateAuditRunning || playerRecordEventIndexAuditRunning) {
     sendJson(response, 409, {
-      error: "An index build is running. Start the crawl after it finishes.",
+      error: "A record output or index build is running. Start the crawl after it finishes.",
     });
     return true;
   }
@@ -3046,9 +3053,9 @@ async function checkAndStartNightlyWttCrawl() {
   if (hasCompletedNightlyWttCrawl(dueAt) || wttCrawlProcess) {
     return;
   }
-  if (headToHeadIndexBuildProcess || autoDerivedIndexBuilds.size > 0
+  if (isolatedMatchOutputLease || headToHeadIndexBuildProcess || autoDerivedIndexBuilds.size > 0
     || playerRecordCandidateAuditRunning || playerRecordEventIndexAuditRunning) {
-    console.log("[wtt-nightly-crawl] delayed while an index build is running");
+    console.log("[wtt-nightly-crawl] delayed while a record output or index build is running");
     return;
   }
 
@@ -3181,9 +3188,9 @@ function handleAdminBuildHeadToHeadIndex(request, response) {
     return true;
   }
 
-  if (wttCrawlProcess || autoDerivedIndexBuilds.size > 0) {
+  if (isolatedMatchOutputLease || wttCrawlProcess || autoDerivedIndexBuilds.size > 0) {
     sendJson(response, 409, {
-      error: "A crawl or derived index build is running. Start the full H2H build after it finishes.",
+      error: "A record output, crawl or derived index build is running. Start the full H2H build after it finishes.",
     });
     return true;
   }
@@ -3620,6 +3627,7 @@ function buildProcessedMatchesCacheKey(options = {}) {
     take: options.take ?? null,
     originalWttOutput: Boolean(options.originalWttOutput),
     verifiedSlimOutput: options.verifiedSlimOutput || null,
+    wttOutputSlimOnly: Boolean(options.wttOutputSlimOnly),
     archiveSignature: options.originalWttOutput ? getWttOutputArchiveSignature(options.event, options) : null,
   });
 }
@@ -3647,6 +3655,7 @@ function buildBaseProcessedMatchesOptions(options = {}) {
     refreshCache: Boolean(options.refreshCache),
     originalWttOutput: Boolean(options.originalWttOutput),
     verifiedSlimOutput: options.verifiedSlimOutput,
+    wttOutputSlimOnly: Boolean(options.wttOutputSlimOnly),
   };
 }
 
@@ -3784,31 +3793,48 @@ async function getProcessedMatchesCached(options = {}) {
   return buildFilteredProcessedMatches(base, options);
 }
 
-async function handleApi(requestUrl, response) {
-  try {
-    refreshTranslationsInBackground("individual-matches");
-    const options = buildOptions(requestUrl.searchParams);
-    if (!options.event) {
-      sendJson(response, 400, {
-        error: "event is required",
-      });
-      return;
-    }
+async function buildMatchOutputPayload(requestUrl, options) {
+  if (requestUrl.pathname === "/api/categories") {
+    const result = await getProcessedMatchesCached({
+      ...options, category: null, round: null, contains: null, docCode: null, limit: null,
+    });
+    return {
+      archiveKind: "",
+      payload: { source: options.source, event: options.event, categories: summarizeCategories(result.filtered) },
+    };
+  }
 
-    if (options.zennihonLiveMode) options.zennihonLiveMode = "refresh";
-    const result = await getProcessedMatchesCached(options);
-    const output = renderOutput(result);
-    const includeMatches = parseBoolean(requestUrl.searchParams.get("includeMatches"));
-    const categoryMatches = getCategorySummaryMatches(result.normalized, {
-      gender: options.gender,
-      discipline: options.discipline,
+  if (requestUrl.pathname === "/api/rounds") {
+    const result = await getProcessedMatchesCached({
+      ...options, round: null, contains: null, docCode: null, limit: null,
     });
-    const roundMatches = getCategorySummaryMatches(result.normalized, {
-      category: options.category,
-      gender: options.gender,
-      discipline: options.discipline,
-    });
-    sendJson(response, 200, {
+    return {
+      archiveKind: "",
+      payload: {
+        source: options.source,
+        event: options.event,
+        rounds: summarizeRoundOptions(result.filtered, result.rules, result.translations),
+      },
+    };
+  }
+
+  const result = await getProcessedMatchesCached({
+    ...options, ...(options.zennihonLiveMode ? { zennihonLiveMode: "refresh" } : {}),
+  });
+  const output = renderOutput(result);
+  const includeMatches = parseBoolean(requestUrl.searchParams.get("includeMatches"));
+  const categoryMatches = getCategorySummaryMatches(result.normalized, {
+    gender: options.gender,
+    discipline: options.discipline,
+  });
+  const roundMatches = getCategorySummaryMatches(result.normalized, {
+    category: options.category,
+    gender: options.gender,
+    discipline: options.discipline,
+  });
+  return {
+    archiveKind: result.archiveKind || "",
+    payload: {
       query: {
         source: options.source,
         event: options.event,
@@ -3833,14 +3859,8 @@ async function handleApi(requestUrl, response) {
       },
       output,
       ...(includeMatches ? { matches: result.filtered } : {}),
-    }, result.archiveKind ? { "x-wtt-output-archive": result.archiveKind } : {});
-    scheduleDerivedIndexesForFinishedWttEvent(options);
-  } catch (error) {
-    console.error("[handleApi]", error?.stack || error);
-    sendJson(response, 500, {
-      error: createFriendlyErrorMessage(error),
-    });
-  }
+    },
+  };
 }
 
 function readCurrentEventCategories(options) {
@@ -3854,84 +3874,138 @@ function readCurrentEventCategories(options) {
   }
 }
 
-function handleCategoriesApi(requestUrl, response) {
-  const options = buildOptions(requestUrl.searchParams);
-  if (!options.event) {
-    sendJson(response, 400, { error: "event is required" });
-    return;
-  }
-  const useIndex = options.originalWttOutput && !options.refreshCache;
-  const sendIndexed = (rows, indexState) => sendJson(response, 200, {
+function sendIndexedCategories(response, options, rows) {
+  sendJson(response, 200, {
     source: options.source,
     event: options.event,
     categories: summarizeCategories(applyFilters(rows, { gender: options.gender, discipline: options.discipline })),
-  }, { "x-event-category-index": indexState });
+  }, { "x-event-category-index": "hit" });
+}
 
-  const ready = useIndex ? readCurrentEventCategories(options) : null;
-  if (ready) {
-    sendIndexed(ready, "hit");
-    return;
+function getMatchOutputMemory() {
+  return {
+    rssMb: Math.round(process.memoryUsage.rss() / 1048576),
+    heapMb: Math.round(process.memoryUsage().heapUsed / 1048576),
+    peakRssMb: Math.round(process.resourceUsage().maxRSS / 1024),
+  };
+}
+
+async function tryIsolatedMatchOutput(requestUrl, response, options) {
+  if (isolatedMatchOutputLease || headToHeadQueryWorker?.pending.size ||
+      wttCrawlProcess || headToHeadIndexBuildProcess || activeDerivedIndexProcesses ||
+      autoDerivedIndexBuilds.size || getEttuHistoryImportPid(DATA_DIR)) {
+    const error = new Error("Another intensive operation is running");
+    error.code = "OUTPUT_BUSY";
+    throw error;
   }
 
-  runHeavyApi(async () => {
-    if (useIndex) {
-      // A preceding request may have built this index while we were queued.
-      const afterWait = readCurrentEventCategories(options);
-      if (afterWait) return sendIndexed(afterWait, "hit");
-
-      const built = await buildEventCategoryIndex(options.event, options).catch((error) => {
-        console.warn(`[event-categories] ${options.event}:`, error.message);
-        return null;
-      });
-      if (built) {
-        try {
-          writeStoredEventCategories(EVENT_CATEGORY_INDEX_DIR, options.event, built);
-        } catch (error) {
-          console.warn(`[event-categories] ${options.event}:`, error.message);
-        }
-        return sendIndexed(built.rows, "rebuilt");
-      }
+  let release;
+  isolatedMatchOutputLease = new Promise((resolve) => { release = resolve; });
+  const abort = new AbortController();
+  const onClose = () => abort.abort();
+  if (response.destroyed) onClose();
+  response.once("close", onClose);
+  const startedAt = Date.now();
+  let previousRevision;
+  try {
+    // The idle H2H process can retain its index and CPU/heap budget after a query.
+    const worker = headToHeadQueryWorker;
+    if (worker?.child.exitCode === null && worker.child.signalCode === null) {
+      const closed = new Promise((resolve) => worker.child.once("close", resolve));
+      resetHeadToHeadQueryWorker(worker, new Error("Yielding to WTT output"), "SIGKILL");
+      await closed;
     }
-    refreshTranslationsInBackground("categories");
-    const result = await getProcessedMatchesCached({
-      ...options, category: null, round: null, contains: null, docCode: null, limit: null,
-    });
+    previousRevision = getWttOriginalDataRevision(options.event, options);
+    const result = await runIsolatedMatchOutput(requestUrl.pathname + requestUrl.search, { signal: abort.signal });
+    console.info("[match-output]", JSON.stringify({
+      event: options.event, path: requestUrl.pathname, mode: "isolated",
+      status: result.statusCode, archive: result.archiveKind, ms: Date.now() - startedAt,
+      web: getMatchOutputMemory(), child: result.telemetry,
+    }));
+    return { ...result, isolated: true };
+  } catch (error) {
+    console.warn("[match-output]", JSON.stringify({
+      event: options.event, path: requestUrl.pathname, mode: "isolated",
+      code: error.code, oom: error.oom, exitCode: error.exitCode, signal: error.signal,
+      ms: Date.now() - startedAt, web: getMatchOutputMemory(),
+    }));
+    throw error;
+  } finally {
+    response.removeListener("close", onClose);
+    try {
+      if (previousRevision !== undefined && previousRevision !== getWttOriginalDataRevision(options.event, options)) {
+        clearProcessedMatchesCache();
+        clearPlayerRecordArchiveParseCache();
+        clearPlayerRecordResultCache();
+        clearHeadToHeadResultCache();
+        scheduleDerivedIndexesForFinishedWttEvent(options);
+      }
+    } catch (error) {
+      console.error("[match-output] archive change check failed:", error?.message || error);
+    } finally {
+      isolatedMatchOutputLease = null;
+      release();
+    }
+  }
+}
 
-    sendJson(response, 200, {
-      source: options.source,
-      event: options.event,
-      categories: summarizeCategories(result.filtered),
-    });
-    scheduleDerivedIndexesForFinishedWttEvent(options);
+async function handleMatchOutput(requestUrl, response, options) {
+  try {
+    let result;
+    if (options.source !== "wtt") {
+      result = await buildMatchOutputPayload(requestUrl, options);
+    } else {
+      if (!options.refreshCache) {
+        try {
+          result = await buildMatchOutputPayload(requestUrl, { ...options, wttOutputSlimOnly: true });
+        } catch (error) {
+          if (error.code !== "WTT_OUTPUT_REQUIRES_WORKER") throw error;
+        }
+      }
+      result ||= await tryIsolatedMatchOutput(requestUrl, response, options);
+    }
+    if (!response.destroyed) {
+      const headers = options.source === "wtt"
+        ? { "x-wtt-output-execution": result.isolated ? "isolated" : "web" }
+        : {};
+      if (result.archiveKind) headers["x-wtt-output-archive"] = result.archiveKind;
+      sendJson(response, result.statusCode || 200, result.payload, headers);
+    }
+  } catch (error) {
+    if (response.destroyed || error.code === "OUTPUT_ABORTED") return;
+    if (error.code === "OUTPUT_BUSY") {
+      return sendJson(response, 503, {
+        error: "別の重い処理を実行中です。少し待ってから再度お試しください。",
+      }, { "retry-after": "3" });
+    }
+    if (error.code === "OUTPUT_TIMEOUT" || error.code === "OUTPUT_TOO_LARGE") {
+      return sendJson(response, error.code === "OUTPUT_TIMEOUT" ? 504 : 413, {
+        error: "記録出力が処理の上限を超えました。種目や検索条件を絞って再度お試しください。",
+      });
+    }
+    if (error.code === "OUTPUT_FAILED") {
+      return sendJson(response, 503, {
+        error: "別プロセスでの記録出力に失敗しました。少し待つか、種目を絞って再度お試しください。",
+      });
+    }
+    console.error("[match-output]", error?.stack || error);
+    sendJson(response, 500, { error: createFriendlyErrorMessage(error) });
+  }
+}
+
+function handleMatchOutputRequest(requestUrl, response) {
+  const options = buildOptions(requestUrl.searchParams);
+  if (!options.event) return sendJson(response, 400, { error: "event is required" });
+  const categories = requestUrl.pathname === "/api/categories" && options.source === "wtt" && !options.refreshCache;
+  const ready = categories ? readCurrentEventCategories(options) : null;
+  if (ready) return sendIndexedCategories(response, options, ready);
+  runHeavyApi(async () => {
+    const indexed = categories ? readCurrentEventCategories(options) : null;
+    if (indexed) return sendIndexedCategories(response, options, indexed);
+    refreshTranslationsInBackground("match-output");
+    await handleMatchOutput(requestUrl, response, options);
   }, response);
 }
-
-async function handleRoundsApi(requestUrl, response) {
-  try {
-    refreshTranslationsInBackground("rounds");
-    const options = buildOptions(requestUrl.searchParams);
-    if (!options.event) {
-      sendJson(response, 400, { error: "event is required" });
-      return;
-    }
-
-    const result = await getProcessedMatchesCached({
-      ...options, round: null, contains: null, docCode: null, limit: null,
-    });
-
-    sendJson(response, 200, {
-      source: options.source,
-      event: options.event,
-      rounds: summarizeRoundOptions(result.filtered, result.rules, result.translations),
-    });
-    scheduleDerivedIndexesForFinishedWttEvent(options);
-  } catch (error) {
-    sendJson(response, 500, {
-      error: createFriendlyErrorMessage(error),
-    });
-  }
-}
-
 async function handleEventSearchApi(requestUrl, response) {
   try {
     const searchParams = requestUrl.searchParams;
@@ -4543,10 +4617,8 @@ const PLAYER_RECORD_ARCHIVE_PARSE_CACHE_MAX = Number(process.env.PLAYER_RECORD_A
 const LIVE_EVENT_REFRESH_GRACE_DAYS = Number(process.env.LIVE_EVENT_REFRESH_GRACE_DAYS || 2);
 const AUTO_DERIVED_INDEX_DISABLED = process.env.AUTO_DERIVED_INDEX_DISABLED === "1";
 const autoDerivedIndexBuilds = new Set();
-const autoDerivedIndexLastScheduled = new Map();
 let autoDerivedIndexBuildPromise = Promise.resolve();
 let autoHeadToHeadIndexUpdatePromise = Promise.resolve();
-const AUTO_DERIVED_INDEX_RESCHEDULE_TTL_MS = Number(process.env.AUTO_DERIVED_INDEX_RESCHEDULE_TTL_MS || 10 * 60_000);
 const PLAYER_RECORD_CANDIDATE_AUDIT_ENABLED = process.env.PLAYER_RECORD_CANDIDATE_AUDIT_ENABLED === "1"
   || (process.env.PLAYER_RECORD_CANDIDATE_AUDIT_ENABLED !== "0" && Boolean(process.env.RENDER_GIT_COMMIT));
 const PLAYER_RECORD_CANDIDATE_AUDIT_START_DELAY_MS = Number(
@@ -4880,7 +4952,9 @@ function isArchivedWttEvent(eventId) {
   return Boolean(archiveEntry?.archived);
 }
 
-function spawnDerivedIndexProcess(args, label) {
+async function spawnDerivedIndexProcess(args, label) {
+  while (isolatedMatchOutputLease) await isolatedMatchOutputLease;
+  activeDerivedIndexProcesses += 1;
   return new Promise((resolve, reject) => {
     const child = spawn(process.execPath, args, {
       cwd: __dirname,
@@ -4905,17 +4979,17 @@ function spawnDerivedIndexProcess(args, label) {
       }
       reject(new Error(`${label} exited with code ${code}${stderr ? `: ${stderr.trim()}` : ""}`));
     });
-  });
+  }).finally(() => { activeDerivedIndexProcesses -= 1; });
 }
 
-function resetHeadToHeadQueryWorker(worker, error) {
+function resetHeadToHeadQueryWorker(worker, error, signal) {
   if (headToHeadQueryWorker !== worker) {
     return;
   }
   headToHeadQueryWorker = null;
   headToHeadQueryWorkerReady = false;
   if (!worker.child.killed && worker.child.exitCode === null && worker.child.signalCode === null) {
-    worker.child.kill();
+    worker.child.kill(signal);
   }
   for (const pending of worker.pending.values()) {
     clearTimeout(pending.timer);
@@ -5017,8 +5091,10 @@ function getHeadToHeadQueryWorker() {
 }
 
 function checkHeadToHeadQueryCapacity() {
-  if (headToHeadQueryWorker?.pending.size) {
-    const error = new Error("別の直接対戦を検索中です。少し待ってからお試しください。");
+  if (isolatedMatchOutputLease || headToHeadQueryWorker?.pending.size) {
+    const error = new Error(isolatedMatchOutputLease
+      ? "大会記録を出力中です。少し待ってからお試しください。"
+      : "別の直接対戦を検索中です。少し待ってからお試しください。");
     error.statusCode = 503;
     throw error;
   }
@@ -5068,9 +5144,18 @@ async function buildDerivedIndexesForFinishedWttEvent(eventId) {
     return;
   }
 
-  if (file.parseSource !== "slim" && fs.existsSync(file.filePath)) {
-    await spawnDerivedIndexProcess(["build_wtt_slim_records.js", file.filePath], "build_wtt_slim_records");
+  const rawPath = path.join(/^TTE\d+$/i.test(eventId) ? ITTF_ARCHIVE_DIR : WTT_ARCHIVE_DIR, `${eventId}.json`);
+  if (fs.existsSync(rawPath)) {
+    await spawnDerivedIndexProcess(["build_wtt_slim_records.js", rawPath], "build_wtt_slim_records");
     clearWttRecordSnapshotCache();
+    try {
+      await spawnDerivedIndexProcess([
+        "--max-old-space-size=112", "--max-semi-space-size=4",
+        "-r", "./runtime_legacy_ittf_patch.js", "server.js", "--build-wtt-output-index", "--event", eventId,
+      ], "build-wtt-output-index");
+    } catch (error) {
+      console.warn(`[wtt-output-index] ${eventId}:`, error?.message || error);
+    }
   }
 
   const refreshedFile = getRuntimeWttRecordFile(eventId) || file;
@@ -5102,29 +5187,10 @@ async function buildDerivedIndexesForFinishedWttEvent(eventId) {
   }
 }
 
-function scheduleDerivedIndexesForFinishedWttEvent(options = {}) {
-  if (AUTO_DERIVED_INDEX_DISABLED || normalizeSource(options.source || "wtt") !== "wtt") {
-    return;
-  }
+function scheduleDerivedIndexesForFinishedWttEvent(options) {
+  if (AUTO_DERIVED_INDEX_DISABLED || options.source !== "wtt") return;
   const eventId = String(options.event || "").trim();
-  if (!eventId || !isArchivedWttEvent(eventId)) {
-    return;
-  }
-  // The API request may have written a new WTT/ITTF archive after the snapshot
-  // was cached. Refresh it before deciding whether derived files are current.
-  clearWttRecordSnapshotCache();
-  const file = getRuntimeWttRecordFile(eventId);
-  if (!file || (isPlayerRecordEventIndexCurrent(file) && isHeadToHeadPersistentIndexCurrent())) {
-    const lastScheduledAt = autoDerivedIndexLastScheduled.get(eventId) || 0;
-    if (Date.now() - lastScheduledAt < AUTO_DERIVED_INDEX_RESCHEDULE_TTL_MS) {
-      return;
-    }
-  }
-  if (autoDerivedIndexBuilds.has(eventId)) {
-    return;
-  }
-
-  autoDerivedIndexLastScheduled.set(eventId, Date.now());
+  if (!isRecordEventId(eventId) || autoDerivedIndexBuilds.has(eventId) || !isArchivedWttEvent(eventId)) return;
   autoDerivedIndexBuilds.add(eventId);
   setImmediate(() => {
     const run = autoDerivedIndexBuildPromise.then(() => buildDerivedIndexesForFinishedWttEvent(eventId));
@@ -10859,19 +10925,15 @@ function startServer() {
     if (
       request.method === "GET" &&
       (
-        requestUrl.pathname === "/api/individual-matches" ||
-        requestUrl.pathname === "/api/categories" ||
-        requestUrl.pathname === "/api/rounds" ||
+        MATCH_OUTPUT_API_PATHS.has(requestUrl.pathname) ||
         requestUrl.pathname === "/api/events/search" ||
         requestUrl.pathname === "/api/players/search" ||
         requestUrl.pathname === "/api/players/records" ||
         requestUrl.pathname === "/api/head-to-head"
       )
     ) {
-      if (requestUrl.pathname === "/api/categories") {
-        handleCategoriesApi(requestUrl, response);
-      } else if (requestUrl.pathname === "/api/rounds") {
-        runHeavyApi(() => handleRoundsApi(requestUrl, response), response);
+      if (MATCH_OUTPUT_API_PATHS.has(requestUrl.pathname)) {
+        handleMatchOutputRequest(requestUrl, response);
       } else if (requestUrl.pathname === "/api/events/search") {
         handleEventSearchApi(requestUrl, response);
       } else if (requestUrl.pathname === "/api/players/search") {
@@ -10882,8 +10944,6 @@ function startServer() {
         // Dispatch is light; the separate worker admits only one active query.
         // Job polling must never wait for the main archive-output queue.
         handleHeadToHeadApi(requestUrl, response);
-      } else {
-        runHeavyApi(() => handleApi(requestUrl, response), response);
       }
       return;
     }
@@ -11470,7 +11530,48 @@ async function runHeadToHeadQueryWorkerCli() {
   }
 }
 
-if (process.argv.includes("--audit-match-coverage")) {
+async function runIsolatedMatchOutputCli() {
+  const target = fs.readFileSync(0, "utf8");
+  const requestUrl = new URL(target, "http://127.0.0.1");
+  const options = buildOptions(requestUrl.searchParams);
+  if (!target.startsWith("/") || requestUrl.origin !== "http://127.0.0.1" ||
+      !MATCH_OUTPUT_API_PATHS.has(requestUrl.pathname) || options.source !== "wtt" || !options.event) {
+    throw new Error("Invalid isolated WTT output request");
+  }
+
+  let response;
+  try {
+    response = { statusCode: 200, ...await buildMatchOutputPayload(requestUrl, options) };
+  } catch (error) {
+    response = { statusCode: 500, archiveKind: "", payload: { error: createFriendlyErrorMessage(error) } };
+  }
+  fs.writeFileSync(3, JSON.stringify({ ...response, telemetry: getMatchOutputMemory() }), "utf8");
+}
+
+async function runWttOutputIndexBuildCli() {
+  const { eventIds } = parsePlayerRecordEventIndexArgs(process.argv.slice(2));
+  for (const eventId of eventIds) {
+    const options = {
+      ...buildOptions(new URLSearchParams({ source: "wtt", event: eventId })),
+      wttDateIndexPath: WTT_DATE_INDEX_PATH,
+      buildRuntimeOutputProof: true,
+    };
+    const index = await buildEventCategoryIndex(eventId, options);
+    if (index) writeStoredEventCategories(EVENT_CATEGORY_INDEX_DIR, eventId, index);
+  }
+}
+
+if (process.argv.includes("--isolated-match-output")) {
+  runIsolatedMatchOutputCli().catch((error) => {
+    console.error("[match-output-worker]", error?.message || error);
+    process.exitCode = 1;
+  });
+} else if (process.argv.includes("--build-wtt-output-index")) {
+  runWttOutputIndexBuildCli().catch((error) => {
+    console.error("[wtt-output-index]", error?.message || error);
+    process.exitCode = 1;
+  });
+} else if (process.argv.includes("--audit-match-coverage")) {
   runMatchCoverageAuditCli().catch((error) => {
     console.error(error?.message || error);
     process.exitCode = 1;

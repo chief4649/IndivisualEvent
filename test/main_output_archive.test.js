@@ -6,7 +6,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { getProcessedMatches, renderOutput } = require("../extract_individual_matches");
+const { buildWttOutputArchiveProof, getProcessedMatches, getWttOriginalDataRevision, renderOutput } = require("../extract_individual_matches");
 
 async function makeDataDir(t) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "main-output-"));
@@ -90,13 +90,20 @@ test("only a verified slim snapshot can replace the original, including all team
     wttArchiveIndexPath: path.join(dir, "archive-index.json"),
   };
   const load = (verifiedSlimOutput = "formatted", extra = {}) => getProcessedMatches({ ...options, verifiedSlimOutput, ...extra });
+  const revision = getWttOriginalDataRevision(event, options);
   const baseline = await load();
   assert.equal(baseline.archiveKind, "original");
+  const proofPath = path.join(dir, "wtt-output-archive-proofs", `${event}.json`);
+  await assert.rejects(fs.access(proofPath), { code: "ENOENT" });
+  await assert.rejects(load("formatted", { wttOutputSlimOnly: true }), { code: "WTT_OUTPUT_REQUIRES_WORKER" });
+  assert.equal(originalReads, 1);
+  await buildWttOutputArchiveProof(event, options);
+  assert.equal(getWttOriginalDataRevision(event, options), revision);
   assert.match(renderOutput(baseline), /8,9,4/);
-  const compactResult = await load();
+  const compactResult = await load("formatted", { wttOutputSlimOnly: true });
   assert.equal(compactResult.archiveKind, "slim");
   assert.equal(renderOutput(compactResult), renderOutput(baseline));
-  assert.equal(originalReads, 1);
+  assert.equal(originalReads, 2);
 
   const located = await load("formatted", { contains: "Final Arena Court Two fixture-20240203" });
   assert.equal(located.archiveKind, "slim");
@@ -104,7 +111,7 @@ test("only a verified slim snapshot can replace the original, including all team
   const wrongVenue = await load("formatted", { contains: "Wrong Venue" });
   assert.equal(wrongVenue.archiveKind, "slim");
   assert.equal(wrongVenue.filtered.length, 0);
-  assert.equal(originalReads, 1);
+  assert.equal(originalReads, 2);
 
   // Structured output still needs the original fields, not only their search text.
   const venueResult = await load("full", { contains: "Final Arena", json: true });
@@ -112,7 +119,6 @@ test("only a verified slim snapshot can replace the original, including all team
   assert.equal(venueResult.filtered.length, 1);
   assert.equal(venueResult.normalized[0].venue, venue);
 
-  const proofPath = path.join(dir, "wtt-output-archive-proofs", `${event}.json`);
   const proof = JSON.parse(await fs.readFile(proofPath, "utf8"));
   proof.searchText.push("A proof with the wrong number of rows");
   await fs.writeFile(proofPath, JSON.stringify(proof));
@@ -135,10 +141,16 @@ test("only a verified slim snapshot can replace the original, including all team
   // A replacement slim needs its own proof. A replacement original invalidates even an exact proof.
   await save(slimPath, match);
   assert.equal((await load("full")).archiveKind, "original");
+  await assert.rejects(fs.access(proofPath), { code: "ENOENT" });
+  await buildWttOutputArchiveProof(event, options);
   assert.equal((await load("full")).archiveKind, "slim");
   const updated = structuredClone(match);
   updated.singles[1].gameScores[2] = "11-2"; // same byte length
   await save(originalPath, updated);
+  assert.notEqual(getWttOriginalDataRevision(event, options), revision);
+  const readsBefore = originalReads;
+  await assert.rejects(load("formatted", { wttOutputSlimOnly: true }), { code: "WTT_OUTPUT_REQUIRES_WORKER" });
+  assert.equal(originalReads, readsBefore);
   const updatedResult = await load();
   assert.equal(updatedResult.archiveKind, "original");
   assert.match(renderOutput(updatedResult), /8,9,2/);
@@ -151,6 +163,16 @@ test("only a verified slim snapshot can replace the original, including all team
 
 test("3216 main output uses matching slim or the full original under the production heap cap", { timeout: 20000 }, async (t) => {
   const dataDir = await makeDataDir(t);
+  const cwd = path.resolve(__dirname, "..");
+  const noNetwork = path.join(dataDir, "no-network.js");
+  await fs.writeFile(noNetwork, 'global.fetch = async () => { throw new Error("no network requests expected for 3216"); };\n');
+  const env = {
+    ...process.env, DATA_DIR: dataDir, HOST: "127.0.0.1", PORT: "0", ADMIN_TOKEN: "", VIEWER_PASSWORD: "",
+    NODE_OPTIONS: `--require="${noNetwork}"`,
+    SKIP_RUNTIME_ARCHIVE_SYNC: "1", AUTO_DERIVED_INDEX_DISABLED: "1", WTT_NIGHTLY_CRAWL_ENABLED: "0",
+    TEAM_TRANSLATIONS_BASE_URL: "", HEAD_TO_HEAD_QUERY_WORKER_WARMUP: "0", PROCESSED_MATCHES_CACHE_TTL_MS: "0",
+    WTT_OUTPUT_IMMUTABLE_BUNDLE: "0", WTT_SLIM_RECORDS_DISABLED: "0",
+  };
   const child = spawn(process.execPath, ["--max-old-space-size=160", "-r", "./runtime_legacy_ittf_patch.js", "-e", `
     const http = require("node:http");
     const listen = http.Server.prototype.listen;
@@ -158,16 +180,9 @@ test("3216 main output uses matching slim or the full original under the product
       this.once("listening", () => process.send(this.address().port));
       return listen.apply(this, args);
     };
-    global.fetch = async () => { throw new Error("no network requests expected for 3216"); };
     require("./server");
   `], {
-    cwd: path.resolve(__dirname, ".."),
-    env: {
-      ...process.env, DATA_DIR: dataDir, HOST: "127.0.0.1", PORT: "0", ADMIN_TOKEN: "", VIEWER_PASSWORD: "",
-      SKIP_RUNTIME_ARCHIVE_SYNC: "1", AUTO_DERIVED_INDEX_DISABLED: "1", WTT_NIGHTLY_CRAWL_ENABLED: "0",
-      TEAM_TRANSLATIONS_BASE_URL: "", HEAD_TO_HEAD_QUERY_WORKER_WARMUP: "0", PROCESSED_MATCHES_CACHE_TTL_MS: "0",
-      WTT_OUTPUT_IMMUTABLE_BUNDLE: "0", WTT_SLIM_RECORDS_DISABLED: "0",
-    },
+    cwd, env,
     stdio: ["ignore", "ignore", "inherit", "ipc"],
   });
   t.after(async () => {
@@ -183,13 +198,17 @@ test("3216 main output uses matching slim or the full original under the product
     const response = await fetch(`http://127.0.0.1:${port}/api/${route}?${params}`, { signal: AbortSignal.timeout(5000) });
     const data = await response.json();
     assert.equal(response.status, 200, data.error);
-    return { ...data, archiveKind: response.headers.get("x-wtt-output-archive") };
+    return {
+      ...data, archiveKind: response.headers.get("x-wtt-output-archive"),
+      execution: response.headers.get("x-wtt-output-execution"),
+    };
   };
   const { categories } = await load("categories");
   assert.deepEqual(categories.map((category) => category.value), ["Men Teams", "Women Teams"]);
   assert.ok((await load("rounds", { category: "Men Teams" })).rounds.length > 0);
   const men = await load("individual-matches", { category: "Men Teams", includeMatches: "true" });
   assert.equal(men.archiveKind, "original");
+  assert.equal(men.execution, "isolated");
   assert.equal(men.meta.returnedMatches, 131);
   assert.ok(men.matches.every((match) => match.categoryName === "Men Teams" && match.matchType === "team"));
   assert.equal(men.matches.reduce((count, match) => count + match.singles.length, 0), 441);
@@ -200,16 +219,29 @@ test("3216 main output uses matching slim or the full original under the product
   assert.equal(full.meta.returnedMatches, 262);
   assert.match(full.output, /▼男子団体/);
   assert.match(full.output, /▼女子団体/);
+  const proofPath = path.join(dataDir, ".cache", "wtt-output-archive-proofs", "3216.json");
+  await assert.rejects(fs.access(proofPath), { code: "ENOENT" });
+  const build = spawn(process.execPath, ["--max-old-space-size=112", "-r", "./runtime_legacy_ittf_patch.js",
+    "server.js", "--build-wtt-output-index", "--event", "3216"], { cwd, env, stdio: "inherit" });
+  const [buildCode] = await once(build, "exit");
+  assert.equal(buildCode, 0);
+  await fs.access(proofPath);
   const slim = await load("individual-matches", { category: "__all__" });
   assert.equal(slim.archiveKind, "slim");
+  assert.equal(slim.execution, "web");
   assert.deepEqual(slim.meta, full.meta);
   assert.equal(slim.output, full.output);
 
   const prkFilter = { category: "Men Teams", contains: "PRK" };
   const prkSlim = await load("individual-matches", prkFilter);
-  const prkOriginal = await load("individual-matches", { ...prkFilter, refreshCache: "true" });
+  const [prkOriginal, live] = await Promise.all([
+    load("individual-matches", { ...prkFilter, refreshCache: "true" }),
+    fetch(`http://127.0.0.1:${port}/api/health/live`, { signal: AbortSignal.timeout(2000) }),
+  ]);
+  assert.equal(live.status, 200);
   assert.equal(prkSlim.archiveKind, "slim");
   assert.equal(prkOriginal.archiveKind, "original");
+  assert.equal(prkOriginal.execution, "isolated");
   assert.equal(prkSlim.meta.returnedMatches, 4);
   assert.deepEqual(prkSlim.meta, prkOriginal.meta);
   assert.equal(prkSlim.output, prkOriginal.output);

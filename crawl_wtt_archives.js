@@ -640,6 +640,16 @@ function buildDerivedArchiveFiles(eventId, args) {
     fs.rmSync(rawPath, { force: true });
     rawDeleted = !fs.existsSync(rawPath);
   }
+  if (rawExists && !rawDeleted) {
+    try {
+      runNodeScript([
+        "--max-old-space-size=112", "--max-semi-space-size=4",
+        "-r", "./runtime_legacy_ittf_patch.js", "server.js", "--build-wtt-output-index", "--event", String(eventId),
+      ], { timeout: 75_000 });
+    } catch (error) {
+      console.warn(`[wtt-output-index] ${eventId}: ${error?.message || error}`);
+    }
+  }
 
   return {
     skipped: false,

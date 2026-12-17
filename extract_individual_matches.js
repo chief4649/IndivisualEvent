@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 
+const { randomBytes } = require("node:crypto");
 const { applyWttEventMetadataOverride } = require("./wtt_event_metadata_overrides");
 const { fetchEttuOfficialResults } = require("./ettu_results");
 const { getEttuHistoryEvent } = require("./ettu_history_registry");
@@ -1608,8 +1609,8 @@ function compareWttOutputArchives(original, slim) {
   return null;
 }
 
-async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_DIR, { buildBundledProof = false } = {}) {
-  const readOriginal = () => readOriginalWttOutputArchive(eventId, options);
+async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_DIR, { proofMode, slimOnly = false } = {}) {
+  const readOriginal = () => slimOnly ? null : readOriginalWttOutputArchive(eventId, options);
   if (process.env.WTT_SLIM_RECORDS_DISABLED === "1") return readOriginal();
   const versions = getWttOriginalArchiveSignatures(eventId, options);
   if (!versions) return readOriginal();
@@ -1617,15 +1618,15 @@ async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_D
   if (!slimFiles.length) return readOriginal();
 
   const proofDir = path.join(cacheDir, OUTPUT_ARCHIVE_PROOF_DIR);
-  const runtime = buildBundledProof ? null : readWttOutputArchiveProof(proofDir, eventId, versions.exact);
-  const bundled = !buildBundledProof && process.env.WTT_OUTPUT_IMMUTABLE_BUNDLE === "1"
+  const runtime = !proofMode ? readWttOutputArchiveProof(proofDir, eventId, versions.exact) : null;
+  const bundled = !proofMode && process.env.WTT_OUTPUT_IMMUTABLE_BUNDLE === "1"
     ? readWttOutputArchiveProof(BUNDLED_OUTPUT_ARCHIVE_PROOF_DIR, eventId, versions.portable)
     : null;
   const runtimeSlim = new Map(runtime?.slim.map((entry) => [entry.signature, entry]));
   const bundledSlim = new Map(bundled?.slim.map((entry) => [entry.signature, entry]));
   const checked = (file) => runtimeSlim.get(file.exact) ?? bundledSlim.get(file.portable);
 
-  if (!buildBundledProof) {
+  if (!proofMode) {
     for (const file of slimFiles) {
       const entry = checked(file);
       if (!entry?.parity || (entry.parity === "formatted" && options.verifiedSlimOutput !== "formatted")) continue;
@@ -1644,27 +1645,25 @@ async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_D
         return resolved;
       }
     }
+
   }
 
   const original = await readOriginal();
-  if (!original || slimFiles.every(checked) || getWttOutputArchiveSignature(eventId, options) !== versions.exact) {
+  if (!proofMode || !original || getWttOutputArchiveSignature(eventId, options) !== versions.exact) {
     return original;
   }
+  const portable = proofMode === "bundled";
   const resolvedOriginal = resolveWttOutputMatches(eventId, original);
   const slim = [];
   for (const file of slimFiles) {
-    const entry = checked(file);
-    const matches = entry ? null : await readSlimOutputCandidate(file, eventId, options);
-    let parity = entry?.parity ?? null;
-    if (matches) {
-      parity = compareWttOutputArchives(resolvedOriginal, resolveWttOutputMatches(eventId, matches));
-    }
-    slim.push({ signature: buildBundledProof ? file.portable : file.exact, parity });
+    const matches = await readSlimOutputCandidate(file, eventId, options);
+    const parity = matches ? compareWttOutputArchives(resolvedOriginal, resolveWttOutputMatches(eventId, matches)) : null;
+    slim.push({ signature: portable ? file.portable : file.exact, parity });
   }
   if (getWttOutputArchiveSignature(eventId, options) === versions.exact) {
     try {
-      writeWttOutputArchiveProof(buildBundledProof ? BUNDLED_OUTPUT_ARCHIVE_PROOF_DIR : proofDir, eventId, {
-        originalSignature: buildBundledProof ? versions.portable : versions.exact,
+      writeWttOutputArchiveProof(portable ? BUNDLED_OUTPUT_ARCHIVE_PROOF_DIR : proofDir, eventId, {
+        originalSignature: portable ? versions.portable : versions.exact,
         originalInfo: original[WTT_OUTPUT_ARCHIVE_INFO],
         slim,
         searchText: slim.some((entry) => entry.parity === "formatted") ? resolvedOriginal.map(getMatchSearchMetadata) : null,
@@ -1676,10 +1675,21 @@ async function readWttOutputArchive(eventId, options, cacheDir = DEFAULT_CACHE_D
   return original;
 }
 
+async function buildWttOutputArchiveProof(eventId, options = {}) {
+  return readWttOutputArchive(eventId, options, options.cacheDir || DEFAULT_CACHE_DIR, { proofMode: "runtime" });
+}
+
+function getWttOriginalDataRevision(eventId, options = {}) {
+  return JSON.stringify(getOriginalWttOutputArchivePaths(eventId, options)
+    .map((filePath) => getWttOutputFileVersion(filePath)?.exact ?? [filePath, null]));
+}
+
 async function readWttOriginalCategories(eventId, options) {
   const matches = options.buildBundledOutputProof
-    ? await readWttOutputArchive(eventId, options, DEFAULT_CACHE_DIR, { buildBundledProof: true })
-    : await readOriginalWttOutputArchive(eventId, options);
+    ? await readWttOutputArchive(eventId, options, DEFAULT_CACHE_DIR, { proofMode: "bundled" })
+    : options.buildRuntimeOutputProof
+      ? await buildWttOutputArchiveProof(eventId, options)
+      : await readOriginalWttOutputArchive(eventId, options);
   if (!matches) return null;
   const seen = new Map();
   for (const match of supplementVerifiedWttResults(eventId, matches)) {
@@ -1691,10 +1701,20 @@ async function readWttOriginalCategories(eventId, options) {
   return [...seen.values()];
 }
 
+function writeWttJsonAtomically(filePath, payload) {
+  ensureDir(path.dirname(filePath));
+  // An isolated output may be killed while writing. Keep the last published file intact.
+  const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+  try {
+    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+    fs.renameSync(tempPath, filePath);
+  } finally {
+    fs.rmSync(tempPath, { force: true });
+  }
+}
+
 function writeWttArchive(archiveDir, eventId, payload) {
-  const archivePath = getWttArchivePath(archiveDir, eventId);
-  ensureDir(path.dirname(archivePath));
-  fs.writeFileSync(archivePath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  writeWttJsonAtomically(getWttArchivePath(archiveDir, eventId), payload);
 }
 
 function writeWttArchiveIfNotSmaller(archiveDir, eventId, payload, options = {}) {
@@ -1760,8 +1780,7 @@ function writeWttDateIndex(indexPath, payload) {
 }
 
 function writeWttArchiveIndex(indexPath, payload) {
-  ensureDir(path.dirname(indexPath));
-  fs.writeFileSync(indexPath, JSON.stringify(payload, null, 2) + "\n", "utf8");
+  writeWttJsonAtomically(indexPath, payload);
 }
 
 function updateWttArchiveIndexEntry(indexPath, eventId, entry) {
@@ -4802,6 +4821,15 @@ function readStoredWttCoverageMatches(eventId, options, { originalOnly = false, 
 
 async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refreshCache, options = {}) {
   if (source === "wtt") {
+    if (options.wttOutputSlimOnly) {
+      if (!refreshCache && options.originalWttOutput && options.verifiedSlimOutput) {
+        const slim = await readWttOutputArchive(eventId, options, cacheDir, { slimOnly: true });
+        if (slim?.[WTT_OUTPUT_ARCHIVE_INFO]?.kind === "slim") return slim;
+      }
+      const error = new Error(`WTT verified slim output requires worker for event ${eventId}`);
+      error.code = "WTT_OUTPUT_REQUIRES_WORKER";
+      throw error;
+    }
     const { archiveDir, fallbackArchiveDir } = getWttOutputArchiveDirs(eventId, options);
     const archiveIndexPath = options.wttArchiveIndexPath || DEFAULT_WTT_ARCHIVE_INDEX_PATH;
     let archived = null;
@@ -6680,6 +6708,7 @@ function createArgs(overrides = {}) {
     writeZennihonArchive: false,
     refreshCache: false,
     omitSetCounts: false,
+    wttOutputSlimOnly: false,
   };
 
   return Object.fromEntries(
@@ -6741,6 +6770,7 @@ async function getProcessedMatches(options = {}) {
       skipWttArchiveWrite: args.skipWttArchiveWrite,
       originalWttOutput: args.originalWttOutput,
       verifiedSlimOutput: args.verifiedSlimOutput,
+      wttOutputSlimOnly: args.wttOutputSlimOnly,
     },
   );
   const archiveInfo = payload[WTT_OUTPUT_ARCHIVE_INFO];
@@ -6883,6 +6913,8 @@ module.exports = {
   translateRoundJaForMatch,
   updateWttArchiveIndexEntry,
   writeWttArchive,
+  buildWttOutputArchiveProof,
+  getWttOriginalDataRevision,
   writeWttArchiveIfNotSmaller,
   writeWttDateIndex,
   writeZennihonArchive,

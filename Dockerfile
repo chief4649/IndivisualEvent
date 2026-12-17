@@ -41,6 +41,7 @@ COPY player_record_event_index_audit.js ./
 COPY player_record_display_filters.js ./
 COPY player_record_verified_sources.js ./
 COPY head_to_head_query_job_store.js ./
+COPY isolated_match_output.js ./
 COPY match_coverage_audit.js ./
 COPY nightly_match_coverage.js ./
 COPY local_mirror.js ./

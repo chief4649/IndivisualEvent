@@ -110,6 +110,7 @@ test("H2H admission reuses an in-flight search and rejects a second distinct wor
   let launched = 0;
   const context = loadHelpers(["checkHeadToHeadQueryCapacity", "startHeadToHeadQueryJob"], {
     crypto, headToHeadQueryWorker: worker, headToHeadQueryJobs: new Map(),
+    isolatedMatchOutputLease: null,
     pruneHeadToHeadQueryJobs() {}, persistHeadToHeadQueryJob() {},
     limitHeadToHeadSearchResult: (result) => result,
     HEAD_TO_HEAD_ASYNC_QUERY_TIMEOUT_MS: 10000,
@@ -129,6 +130,10 @@ test("H2H admission reuses an in-flight search and rejects a second distinct wor
   finish({events: []});
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(job.status, "complete");
+  context.isolatedMatchOutputLease = Promise.resolve();
+  assert.throws(() => context.startHeadToHeadQueryJob({playerA: "A", playerB: "C"}), {statusCode: 503});
+  assert.equal(launched, 1);
+  context.isolatedMatchOutputLease = null;
   assert.equal(context.checkHeadToHeadQueryCapacity(), undefined);
 });
 

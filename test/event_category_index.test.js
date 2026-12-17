@@ -5,6 +5,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
+const { setTimeout: sleep } = require("node:timers/promises");
 const { getWttCategoryArchiveSignature } = require("../extract_individual_matches");
 const { buildEventCategoryIndex, readStoredEventCategories, writeStoredEventCategories } = require("../event_category_index");
 
@@ -57,6 +58,17 @@ test("the categories endpoint serves its persisted index while the heavy API is 
   await writeOriginal([men, women]);
   const newer = new Date(Date.now() + 60_000);
   await fs.utimes(options.wttDateIndexPath, newer, newer);
+  const index = await buildEventCategoryIndex(EVENT_ID, options);
+  writeStoredEventCategories(path.join(dir, ".cache", "event-category-index"), EVENT_ID, index);
+  const workerReadyPath = path.join(dir, "worker-started");
+  const pauseWorker = path.join(dir, "pause-worker.js");
+  await fs.writeFile(pauseWorker, `
+    const fs = require("node:fs");
+    if (process.argv.includes("--isolated-match-output") && !fs.existsSync(${JSON.stringify(workerReadyPath)})) {
+      fs.writeFileSync(${JSON.stringify(workerReadyPath)}, "");
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    }
+  `);
   const child = spawn(process.execPath, ["-e", `
     const {Server} = require("node:http");
     const listen = Server.prototype.listen;
@@ -64,15 +76,12 @@ test("the categories endpoint serves its persisted index while the heavy API is 
       this.once("listening", () => process.send(this.address().port));
       return listen.apply(this, args);
     };
-    global.fetch = async () => {
-      process.send("upstream-started");
-      await new Promise(() => {});
-    };
     require("./server");
   `], {
     cwd: path.join(__dirname, ".."),
     env: {
       ...process.env, DATA_DIR: dir, PORT: "0", HOST: "127.0.0.1", ADMIN_TOKEN: "", VIEWER_PASSWORD: "",
+      NODE_OPTIONS: `--require="${pauseWorker}"`,
       SKIP_RUNTIME_ARCHIVE_SYNC: "1", AUTO_DERIVED_INDEX_DISABLED: "1", WTT_NIGHTLY_CRAWL_ENABLED: "0",
       HEAVY_API_MAX_CONCURRENT: "1", HEAD_TO_HEAD_QUERY_WORKER_WARMUP: "0", TEAM_TRANSLATIONS_BASE_URL: "",
     },
@@ -89,15 +98,17 @@ test("the categories endpoint serves its persisted index while the heavy API is 
   const url = `${base}/categories?source=wtt&event=${EVENT_ID}`;
   const first = await fetch(url, { signal: AbortSignal.timeout(3000) });
   assert.equal(first.status, 200);
-  assert.equal(first.headers.get("x-event-category-index"), "rebuilt");
+  assert.equal(first.headers.get("x-event-category-index"), "hit");
   assert.deepEqual((await first.json()).categories.map((item) => item.value), ["Men Singles", "Women Singles"]);
 
-  const upstream = once(child, "message", { signal: AbortSignal.timeout(3500) });
   const abort = new AbortController();
-  const busy = fetch(`${base}/individual-matches?event=98990`, { signal: abort.signal }).catch((error) => error);
+  const busy = fetch(`${base}/individual-matches?event=${EVENT_ID}&refreshCache=1`, { signal: abort.signal }).catch((error) => error);
   try {
-    const [started] = await upstream;
-    assert.equal(started, "upstream-started");
+    for (let attempt = 0; attempt < 50; attempt += 1) {
+      if (await fs.stat(workerReadyPath).catch(() => null)) break;
+      await sleep(20);
+    }
+    await fs.access(workerReadyPath);
     const fast = await fetch(`${url}&gender=women`, { signal: AbortSignal.timeout(2500) });
     assert.equal(fast.status, 200);
     assert.equal(fast.headers.get("x-event-category-index"), "hit");
@@ -105,5 +116,8 @@ test("the categories endpoint serves its persisted index while the heavy API is 
   } finally {
     abort.abort();
     await busy;
+    const resumed = await fetch(`${base}/rounds?event=${EVENT_ID}`, { signal: AbortSignal.timeout(2500) });
+    assert.equal(resumed.status, 200);
+    await resumed.json();
   }
 });
