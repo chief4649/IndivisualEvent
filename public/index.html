@@ -1471,13 +1471,6 @@
           title.textContent = `▼${event.eventName || event.event || ""}${dateLabel}`;
           eventBox.appendChild(title);
 
-          if (event.playerOrgs?.length) {
-            const affiliation = document.createElement("div");
-            affiliation.className = "search-result-meta";
-            affiliation.textContent = `所属：${event.playerOrgs.join("・")}`;
-            eventBox.appendChild(affiliation);
-          }
-
           const rawGroups = Array.isArray(event.matchGroups) && event.matchGroups.length > 0
             ? event.matchGroups
             : [{

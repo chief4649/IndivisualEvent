@@ -77,7 +77,9 @@ test("successful career search clears shared error and hides empty opponent org 
     setStatus: (message) => statusMessages.push(message),
     fetchWithTimeout: async (url) => { requests.push(new URL(url, "http://local").searchParams); return { status: 200, ok: true }; },
     readJsonResponse: async () => playerRecordSource.value === "zennihon" ? {
-      events: [{ eventName: "2025年度", playerOrgs: ["甲大学", "乙クラブ"], matches: [] }],
+      events: [{ eventName: "2025年度", playerOrgs: ["甲大学", "乙クラブ"], matches: [
+        { roundLabel: "決勝", line: "松島輝空（甲大学）　5　相手（乙クラブ）" },
+      ] }],
     } : { events: [{ eventName: "GIONIS2013", matches: [
       { roundLabel: "R32", line: careerLine },
       { roundLabel: "R16", line: "PLAYER (A)　1-3　OTHER" },
@@ -105,7 +107,9 @@ test("successful career search clears shared error and hides empty opponent org 
   await context.loadPlayerRecords({ name: "松島輝空", playerId: "test-id" });
   assert.equal(requests[1].get("source"), "zennihon");
   assert.equal(requests[1].get("playerId"), "test-id");
-  assert.equal(playerRecords.children[0].children[1].textContent, "所属：甲大学・乙クラブ");
+  const domesticEvent = playerRecords.children[0];
+  assert.equal(domesticEvent.children.length, 2);
+  assert.equal(domesticEvent.children[1].children[1].children[1].textContent, "松島輝空（甲大学）　5　相手（乙クラブ）");
 });
 
 test("the career organization filter uses raw labels even when two displayed affiliations look the same", () => {
