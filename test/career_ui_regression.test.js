@@ -74,10 +74,12 @@ test("successful career search clears shared error and hides empty opponent org 
     document: { createElement },
     setStatus: (message) => statusMessages.push(message),
     fetchWithTimeout: async (url) => { requests.push(new URL(url, "http://local").searchParams); return { status: 200, ok: true }; },
-    readJsonResponse: async () => ({ events: [{ eventName: "GIONIS2013", matches: [
+    readJsonResponse: async () => playerRecordSource.value === "zennihon" ? {
+      events: [{ eventName: "2025年度", playerOrgs: ["甲大学", "乙クラブ"], matches: [] }],
+    } : { events: [{ eventName: "GIONIS2013", matches: [
       { roundLabel: "R32", line: careerLine },
       { roundLabel: "R16", line: "PLAYER (A)　1-3　OTHER" },
-    ] }] }),
+    ] }] },
   });
   vm.runInContext("let playerRecordsRequestId = 0, playerRecordsController = null;\n" + readInlineFunctions(
     "function makeLoadingStatus", "function setBusy",
@@ -101,6 +103,7 @@ test("successful career search clears shared error and hides empty opponent org 
   await context.loadPlayerRecords({ name: "松島輝空", playerId: "test-id" });
   assert.equal(requests[1].get("source"), "zennihon");
   assert.equal(requests[1].get("playerId"), "test-id");
+  assert.equal(playerRecords.children[0].children[1].textContent, "所属：甲大学・乙クラブ");
 });
 
 test("career jump controls follow the result height and navigate to the career boundaries", () => {

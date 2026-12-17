@@ -82,6 +82,51 @@ test("same-name entrants in the same draw do not silently share an identity", as
   assert.notEqual(first.events[0].matchGroups[0].matches[0].documentCode, second.events[0].matchGroups[0].matches[0].documentCode);
 });
 
+test("a career and H2H follow affiliation changes while displaying each edition's clubs", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const schoolA = player("41", a.name, "甲中学");
+  const schoolB = player("42", b.name, "乙中学");
+  await write("2022", [match("2022", 401, [schoolA, schoolB])]);
+  await write("2024", [match("2024", 401, [a, b])]);
+  await write("2025", [
+    match("2025", 401, [player(a.id, a.name, "甲大学"), player(b.id, b.name, "乙大学")]),
+    match("2025", 501, [a, d], {
+      documentCode: "JB+JB501", categoryName: "Junior Boys Singles",
+    }),
+  ]);
+  await buildZennihonSearchIndex(options);
+  const { results } = query("search", { q: "松島輝空" }).payload;
+  assert.equal(results.length, 1);
+  assert.equal(results[0].entryLabel, undefined);
+  assert.deepEqual(results[0].affiliations, [
+    { event: "2025", orgs: ["甲大学", "甲クラブ"] },
+    { event: "2024", orgs: ["甲クラブ"] },
+    { event: "2022", orgs: ["甲中学"] },
+  ]);
+  const aId = results[0].playerId;
+  const bId = query("search", { q: b.name }).payload.results[0].playerId;
+  const records = query("records", { playerId: aId }).payload;
+  assert.deepEqual(records.events.map((event) => event.playerOrgs), results[0].affiliations.map(({ orgs }) => orgs));
+  assert.equal(records.meta.returnedMatches, 4);
+  const h2h = query("head-to-head", { playerAId: aId, playerBId: bId }).payload;
+  assert.equal(h2h.summary.totalMatches, 3);
+  assert.match(h2h.events[0].matchGroups[0].matches[0].line, /甲大学.*乙大学/);
+  assert.match(h2h.events[2].matchGroups[0].matches[0].line, /甲中学.*乙中学/);
+});
+
+test("does not join isolated careers or reuse an ambiguous school's identity across generations", async (t) => {
+  const { options, write, query } = await fixture(t);
+  await write("2012", [match("2012", 101, [player(b.id, b.name, "乙高"), player(a.id, a.name, "甲高")])]);
+  await write("2021", [match("2021", 101, [player(b.id, b.name, "乙高"), d])]);
+  await write("2025", [match("2025", 101, [b, d]), match("2025", 201, [c, a])]);
+  await buildZennihonSearchIndex(options);
+  const sameSchool = query("search", { q: b.name }).payload.results.filter((p) => p.org === "乙高");
+  assert.deepEqual(sameSchool.map((p) => p.years), [["2021"], ["2012"]]);
+  const isolated = query("search", { q: a.name }).payload.results;
+  assert.deepEqual(isolated.map((p) => p.years), [["2025"], ["2012"]]);
+  assert.ok(isolated.every((p) => p.entryLabel === "同名要確認"));
+});
+
 test("publishes additional live results atomically without replacing historical archives", async (t) => {
   const { options, search, write, query } = await fixture(t);
   assert.equal(query("search", { q: a.name }).status, 503);
@@ -92,12 +137,12 @@ test("publishes additional live results atomically without replacing historical 
   const bId = query("search", { q: b.name }).payload.results[0].playerId;
   await write("2025", [match("2025", 302, [a, c])], true);
   assert.equal(await getZennihonInputRevision(options.archiveDir, options.cacheDir), revision);
-  await write("2026", [match("2026", 401, [a, b], { overallScore: "L-W", gameScores: [] })], true);
+  await write("2026", [match("2026", 401, [player(a.id, a.name, "新所属"), b], { overallScore: "L-W", gameScores: [] })], true);
   assert.notEqual(await getZennihonInputRevision(options.archiveDir, options.cacheDir), revision);
   await buildZennihonSearchIndex(options);
   const { payload } = query("head-to-head", { playerAId: aId, playerBId: bId });
   assert.deepEqual(payload.summary, { playerAWins: 1, playerBWins: 1, totalMatches: 2 });
-  assert.equal(payload.events[0].matchGroups[0].matches[0].line, "張本智和（乙クラブ）　不戦勝　松島輝空（甲クラブ）");
+  assert.equal(payload.events[0].matchGroups[0].matches[0].line, "張本智和（乙クラブ）　不戦勝　松島輝空（新所属）");
   assert.equal(payload.events[1].matchGroups[0].matches[0].documentCode, "MS+MS401");
   await write("2026", null, true);
   await assert.rejects(buildZennihonSearchIndex(options), /Invalid All Japan archive/);

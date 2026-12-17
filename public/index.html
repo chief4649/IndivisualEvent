@@ -1311,7 +1311,10 @@
       function getPlayerCandidateDetails(item) {
         if (!item.playerId) return item.registered ? "辞書登録あり" : "未登録";
         const years = (item.years || []).map((year) => `${year}年度`).join("、");
-        return [item.org || "所属不明", years, item.entryLabel].filter(Boolean).join("　");
+        const otherOrgs = new Set((item.affiliations || []).flatMap(({ orgs }) => orgs || []));
+        otherOrgs.delete(item.org);
+        const org = `${item.org || "所属不明"}${otherOrgs.size ? ` ほか${otherOrgs.size}所属` : ""}`;
+        return [org, years, item.entryLabel].filter(Boolean).join("　");
       }
 
       function renderHeadToHeadPlayerCandidates(target, data) {
@@ -1467,6 +1470,13 @@
           const dateLabel = event.dateLabel ? `（${event.dateLabel}）` : "";
           title.textContent = `▼${event.eventName || event.event || ""}${dateLabel}`;
           eventBox.appendChild(title);
+
+          if (event.playerOrgs?.length) {
+            const affiliation = document.createElement("div");
+            affiliation.className = "search-result-meta";
+            affiliation.textContent = `所属：${event.playerOrgs.join("・")}`;
+            eventBox.appendChild(affiliation);
+          }
 
           const rawGroups = Array.isArray(event.matchGroups) && event.matchGroups.length > 0
             ? event.matchGroups
