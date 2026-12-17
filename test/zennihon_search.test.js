@@ -148,3 +148,28 @@ test("publishes additional live results atomically without replacing historical 
   await assert.rejects(buildZennihonSearchIndex(options), /Invalid All Japan archive/);
   assert.equal(query("head-to-head", { playerAId: aId, playerBId: bId }).payload.summary.totalMatches, 2);
 });
+
+test("All Japan affiliation displays use halfwidth letters without changing raw affiliations or match links", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const affiliation = "ＡＮＡ２（Ｊｒ．）";
+  const original = match("2025", 401, [player(a.id, a.name, affiliation), b]);
+  await write("2025", [original]);
+  const archive = path.join(options.archiveDir, "2025.json");
+  const originalBytes = await fs.readFile(archive);
+  await buildZennihonSearchIndex(options);
+  const aEntry = query("search", { q: a.name }).payload.results[0];
+  const bEntry = query("search", { q: b.name }).payload.results[0];
+  assert.deepEqual(aEntry.affiliations, [{ event: "2025", orgs: ["ANA２（Jr．）"] }]);
+  assert.equal(aEntry.org, "ANA２（Jr．）");
+  const records = query("records", { playerId: aEntry.playerId }).payload;
+  assert.equal(records.meta.returnedMatches, 1);
+  assert.deepEqual(records.events[0].playerOrgs, ["ANA２（Jr．）"]);
+  const h2h = query("head-to-head", { playerAId: aEntry.playerId, playerBId: bEntry.playerId }).payload;
+  assert.deepEqual(h2h.summary, { playerAWins: 1, playerBWins: 0, totalMatches: 1 });
+  for (const event of [records.events[0], h2h.events[0]]) {
+    const row = event.matchGroups[0].matches[0];
+    assert.equal(row.documentCode, original.documentCode);
+    assert.match(row.line, /松島輝空（ANA２（Jr．））　4,-8,9,6　張本智和（乙クラブ）/);
+  }
+  assert.deepEqual(await fs.readFile(archive), originalBytes);
+});

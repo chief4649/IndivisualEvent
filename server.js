@@ -26,6 +26,7 @@ const {
   getPlayerRecordEventIndexAuditSignature,
 } = require("./player_record_event_index_audit");
 const { isPlayerRecordDoublesMatch } = require("./player_record_display_filters");
+const { halfwidthAffiliation } = require("./affiliation_display");
 const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerifiedUnplayedTeamSlot } = require("./player_record_verified_sources");
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
 const { createIsolatedMatchOutputRunner } = require("./isolated_match_output");
@@ -6009,11 +6010,12 @@ function getCompetitorNameCandidates(competitor) {
   return values.map((value) => String(value || "").trim()).filter(Boolean);
 }
 
-function getCompetitorDisplayNameForRecord(competitor, translations) {
+function getCompetitorDisplayNameForRecord(competitor, translations, formatAffiliation) {
   if (!competitor || competitor.participantDetailMissing === true) {
     return "";
   }
 
+  const withOrg = (name, org) => org ? `${name}（${formatAffiliation ? formatAffiliation(org) : org}）` : name;
   const sourcePlayers = Array.isArray(competitor.players) ? competitor.players : [];
   const players = sourcePlayers
     .map((player) => ({
@@ -6024,24 +6026,18 @@ function getCompetitorDisplayNameForRecord(competitor, translations) {
     }));
 
   if (sourcePlayers.length > 1 && players.some((player) => !player.name)) {
-    return players.map((player) => player.name ? (player.org ? `${player.name}（${player.org}）` : player.name) : "").join("／");
+    return players.map((player) => player.name ? withOrg(player.name, player.org) : "").join("／");
   }
   const namedPlayers = players.filter((player) => player.name);
 
   if (namedPlayers.length >= 2) {
     const names = namedPlayers.map((player) => player.name).join("／");
     const orgs = [...new Set(namedPlayers.map((player) => player.org).filter(Boolean))];
-    if (orgs.length === 0) {
-      return names;
-    }
-    if (orgs.length === 1) {
-      return `${names}（${orgs[0]}）`;
-    }
-    return `${names}（${orgs.join("／")}）`;
+    return withOrg(names, orgs.join("／"));
   }
 
   if (namedPlayers.length === 1) {
-    return namedPlayers[0].org ? `${namedPlayers[0].name}（${namedPlayers[0].org}）` : namedPlayers[0].name;
+    return withOrg(namedPlayers[0].name, namedPlayers[0].org);
   }
 
   for (const candidate of getCompetitorNameCandidates(competitor)) {
@@ -6052,14 +6048,14 @@ function getCompetitorDisplayNameForRecord(competitor, translations) {
     const translatedOrg = translateOrg(competitor.org || "", translations, {
       orgCode: competitor.orgCode,
     });
-    return translatedOrg ? `${name}（${translatedOrg}）` : name;
+    return withOrg(name, translatedOrg);
   }
 
   return "";
 }
 
-function formatCompetitorForRecord(competitor, translations, match = null) {
-  const displayName = getCompetitorDisplayNameForRecord(competitor, translations);
+function formatCompetitorForRecord(competitor, translations, match = null, formatAffiliation) {
+  const displayName = getCompetitorDisplayNameForRecord(competitor, translations, formatAffiliation);
   if (/^[\s\u3000]*(?:\(\)|（）)[\s\u3000]*$/.test(displayName)) return "";
   if (displayName) return displayName;
   return competitor?.participantDetailMissing === true || match?.participantDetailMissing === true ? "" : "TBD";
@@ -7005,7 +7001,7 @@ function writePlayerRecordEventIndexForFile(file, deps = null) {
   };
 }
 
-function buildPlayerRecordLineFromRecord(record, translations) {
+function buildPlayerRecordLineFromRecord(record, translations, formatAffiliation) {
   if (!record || typeof record !== "object") {
     return "";
   }
@@ -7019,10 +7015,23 @@ function buildPlayerRecordLineFromRecord(record, translations) {
     ...(Number.isInteger(record.recordWinnerIndex) ? { recordWinnerIndex: record.recordWinnerIndex } : {}),
     ...(record.recordWinnerEvidence ? { recordWinnerEvidence: record.recordWinnerEvidence } : {}),
   };
-  const left = formatCompetitorForRecord(record.left, translations, matchForScore);
-  const right = formatCompetitorForRecord(record.right, translations, matchForScore);
+  const left = formatCompetitorForRecord(record.left, translations, matchForScore, formatAffiliation);
+  const right = formatCompetitorForRecord(record.right, translations, matchForScore, formatAffiliation);
   const score = formatGameScoresForRecord(matchForScore, Number(record.leftIndex || 0));
   return `${left}　${score}　${right}`;
+}
+
+function withAffiliationDisplayLine(match, buildLine) {
+  // Keep the original line for deduplication and the affiliation filter.
+  if (halfwidthAffiliation(match.line) === match.line) return match;
+  const displayLine = buildLine();
+  return displayLine === match.line ? match : { ...match, _displayLine: displayLine };
+}
+
+function displayAffiliationsInRecordMatch(match) {
+  if (!match?._displayLine) return match;
+  const { _displayLine, ...output } = match;
+  return { ...output, line: _displayLine };
 }
 
 function materializePlayerRecordMatch(match, translations) {
@@ -7037,7 +7046,8 @@ function materializePlayerRecordMatch(match, translations) {
     return match;
   }
   const { record, ...displayMatch } = match;
-  return { ...displayMatch, line };
+  return withAffiliationDisplayLine({ ...displayMatch, line }, () =>
+    buildPlayerRecordLineFromRecord(record, translations, halfwidthAffiliation));
 }
 
 function resolvePlayerRecordIndexedMatch(index, entry) {
@@ -8021,14 +8031,25 @@ function filterIndexedPlayerRecordEventsByOrgFilter(indexed, orgFilter, translat
     .map(([, translated]) => String(translated || "").trim())
     .filter((translated) => translated && translated !== translatedNeedle);
 
-  const normalizeIndexedLine = (line) => {
-    let normalizedLine = String(line || "");
+  const normalizeIndexedLine = (line, displayLine) => {
+    let normalizedLine = line;
     orgLabels.forEach((label) => {
       siblingTranslatedNames.forEach((siblingName) => {
-        normalizedLine = normalizedLine.replaceAll(`${siblingName}（${label}）`, `${translatedNeedle}（${label}）`);
+        const exact = `${siblingName}（${label}）`;
+        if (displayLine) {
+          let cursor = 0;
+          let converted = "";
+          // Width conversion preserves offsets, even if two raw labels look identical after conversion.
+          for (let start = normalizedLine.indexOf(exact); start >= 0; start = normalizedLine.indexOf(exact, cursor)) {
+            converted += displayLine.slice(cursor, start) + translatedNeedle + displayLine.slice(start + siblingName.length, start + exact.length);
+            cursor = start + exact.length;
+          }
+          displayLine = converted + displayLine.slice(cursor);
+        }
+        normalizedLine = normalizedLine.replaceAll(exact, `${translatedNeedle}（${label}）`);
       });
     });
-    return normalizedLine;
+    return { line: normalizedLine, ...(displayLine ? { _displayLine: displayLine } : {}) };
   };
 
   const events = indexed.events
@@ -8039,11 +8060,11 @@ function filterIndexedPlayerRecordEventsByOrgFilter(indexed, orgFilter, translat
         if (!hasOrgLabel) {
           return null;
         }
-        const normalizedLine = normalizeIndexedLine(line);
-        if (!normalizedLine.includes(translatedNeedle)) {
+        const normalized = normalizeIndexedLine(line, match._displayLine);
+        if (!normalized.line.includes(translatedNeedle)) {
           return null;
         }
-        return normalizedLine === line ? match : { ...match, line: normalizedLine };
+        return normalized.line === line ? match : { ...match, ...normalized };
       }).filter(Boolean);
       if (matches.length === 0) {
         return null;
@@ -8372,12 +8393,12 @@ async function getPlayerRecordSearchResult(name, translatedName, needles, option
   };
 }
 
-function buildHeadToHeadMatchLine(match, translations) {
+function buildHeadToHeadMatchLine(match, translations, formatAffiliation) {
   const winnerIndex = getWinnerIndexForRecord(match);
   const leftIndex = winnerIndex === 0 || winnerIndex === 1 ? winnerIndex : 0;
   const rightIndex = leftIndex === 0 ? 1 : 0;
-  const left = formatCompetitorForRecord(match.competitors?.[leftIndex], translations, match);
-  const right = formatCompetitorForRecord(match.competitors?.[rightIndex], translations, match);
+  const left = formatCompetitorForRecord(match.competitors?.[leftIndex], translations, match, formatAffiliation);
+  const right = formatCompetitorForRecord(match.competitors?.[rightIndex], translations, match, formatAffiliation);
   const score = formatGameScoresForRecord(match, leftIndex);
   return `${left}　${score}　${right}`;
 }
@@ -9456,13 +9477,13 @@ function pushHeadToHeadMatch(matches, match, playerAIndex, playerBIndex, transla
         source: sourceMatch.source,
         discipline: parentMatch ? "teams" : sourceMatch.discipline,
       }, translations, rules, roundContext);
-  matches.push({
+  matches.push(withAffiliationDisplayLine({
     categoryName: sourceMatch.categoryName || match.categoryName || "",
     roundLabel: displayedRound,
     line: buildHeadToHeadMatchLine(match, translations),
     documentCode: match.documentCode || sourceMatch.documentCode || "",
     winner: winnerIndex === playerAIndex ? "a" : winnerIndex === playerBIndex ? "b" : null,
-  });
+  }, () => buildHeadToHeadMatchLine(match, translations, halfwidthAffiliation)));
 }
 
 async function collectHeadToHeadMatches(snapshot, playerANeedles, playerBNeedles) {
@@ -10471,7 +10492,10 @@ function buildHeadToHeadApiPayload(query, searchResult, eventLimit, matchLimit) 
     returnedMatches += matches.length;
     limitedEvents.push({
       ...event,
-      matches,
+      matches: matches.map(displayAffiliationsInRecordMatch),
+      ...(Array.isArray(event.matchGroups) ? { matchGroups: event.matchGroups.map((group) =>
+        Array.isArray(group?.matches) ? { ...group, matches: group.matches.map(displayAffiliationsInRecordMatch) } : group,
+      ) } : {}),
     });
   }
 
@@ -10664,7 +10688,7 @@ async function handlePlayerRecordsApi(requestUrl, response) {
         break;
       }
       const remainingMatches = matchLimit - returnedMatches;
-      const matches = event.matches.slice(0, remainingMatches);
+      const matches = event.matches.slice(0, remainingMatches).map(displayAffiliationsInRecordMatch);
       if (matches.length === 0) {
         continue;
       }

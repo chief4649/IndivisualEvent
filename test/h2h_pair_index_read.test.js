@@ -6,6 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 const vm = require("node:vm");
 const test = require("node:test");
+const { halfwidthAffiliation } = require("../affiliation_display");
 
 function pairIndexHelpers() {
   const source = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
@@ -153,6 +154,7 @@ test("pair-index H2H round labels use fresh per-category event context without a
 
   const context = vm.createContext({
     getParsedPlayerRecordArchive: (file) => archiveReads.push(file),
+    halfwidthAffiliation,
     getParsedHeadToHeadArchive: (file) => archiveReads.push(file),
     TRANSLATIONS_PATH: "translations",
     RULES_PATH: "rules",
@@ -173,6 +175,7 @@ test("pair-index H2H round labels use fresh per-category event context without a
   });
   vm.runInContext(functionSource("getHeadToHeadCategoryKey", source), context);
   vm.runInContext(functionSource("buildHeadToHeadRoundContexts", source), context);
+  vm.runInContext(functionSource("withAffiliationDisplayLine", source), context);
   vm.runInContext(functionSource("pushHeadToHeadMatch", source), context);
   vm.runInContext(functionSource("collectHeadToHeadMatchesFromPairIndex", source), context);
   const expectedContexts = context.buildHeadToHeadRoundContexts(allEventMatches);

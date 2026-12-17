@@ -9,6 +9,7 @@ const { resolveKnockoutOutcomes } = require("./record_knockout_outcome");
 const { supplementVerifiedWttResults } = require("./wtt_verified_result_supplements");
 const { readWttOutputArchiveProof, writeWttOutputArchiveProof } = require("./wtt_output_archive_proof");
 const { getZennihonLiveResults, normalizeZennihonEventId } = require("./zennihon_live_results");
+const { halfwidthAffiliation } = require("./affiliation_display");
 
 const WTT_OFFICIAL_RESULT_URLS = [
   "https://liveeventsapi.worldtabletennis.com/api/cms/GetOfficialResult",
@@ -5456,7 +5457,7 @@ function getCompetitorDisplayName(competitor, translations) {
       }),
     }));
   if (sourcePlayers.length > 1 && players.some((player) => !player.name)) {
-    return players.map((player) => player.name ? (player.org ? `${player.name}（${player.org}）` : player.name) : "").join("／");
+    return players.map((player) => player.name ? (player.org ? `${player.name}（${halfwidthAffiliation(player.org)}）` : player.name) : "").join("／");
   }
   const namedPlayers = players.filter((player) => player.name);
 
@@ -5466,21 +5467,18 @@ function getCompetitorDisplayName(competitor, translations) {
     if (orgs.length === 0) {
       return names;
     }
-    if (orgs.length === 1) {
-      return `${names}（${orgs[0]}）`;
-    }
-    return `${names}（${orgs.join("／")}）`;
+    return `${names}（${halfwidthAffiliation(orgs.join("／"))}）`;
   }
 
   if (namedPlayers.length === 1) {
-    return namedPlayers[0].org ? `${namedPlayers[0].name}（${namedPlayers[0].org}）` : namedPlayers[0].name;
+    return namedPlayers[0].org ? `${namedPlayers[0].name}（${halfwidthAffiliation(namedPlayers[0].org)}）` : namedPlayers[0].name;
   }
 
   const name = translatePlayerWithOrg(competitor.name || "", competitor.orgCode || competitor.org, translations);
   const translatedOrg = translateOrg(competitor.org || "", translations, {
     orgCode: competitor.orgCode,
   });
-  return translatedOrg ? `${name}（${translatedOrg}）` : name;
+  return translatedOrg ? `${name}（${halfwidthAffiliation(translatedOrg)}）` : name;
 }
 
 function getTeamSubMatchCompetitorName(competitor, translations) {
@@ -6340,7 +6338,7 @@ function formatNameWithOrgEn(name, org) {
   if (!normalizedName) {
     return "";
   }
-  return normalizedOrg ? `${normalizedName} (${normalizedOrg})` : normalizedName;
+  return normalizedOrg ? `${normalizedName} (${halfwidthAffiliation(normalizedOrg)})` : normalizedName;
 }
 
 function getCompetitorDisplayNameEn(competitor) {
@@ -6366,7 +6364,7 @@ function getCompetitorDisplayNameEn(competitor) {
       return names;
     }
     if (orgs.length === 1) {
-      return `${names} (${orgs[0]})`;
+      return formatNameWithOrgEn(names, orgs[0]);
     }
     return namedPlayers.map((player) => formatNameWithOrgEn(player.name, player.org)).join(" / ");
   }
@@ -6398,7 +6396,7 @@ function getTeamSubMatchCompetitorNameEn(competitor) {
 }
 
 function getTeamNameEn(team) {
-  return String(team?.org || team?.orgCode || team?.name || "").trim();
+  return halfwidthAffiliation(String(team?.org || team?.orgCode || team?.name || "").trim());
 }
 
 function formatJaHeader(match, translations, rules) {
@@ -6413,8 +6411,8 @@ function formatJaHeader(match, translations, rules) {
 function formatJaTeamLine(match, translations) {
   const displayedTeams = getDisplayedTeamIndexes(match);
   const { leftIndex, rightIndex } = displayedTeams;
-  const left = translateTeam(match.teams[leftIndex], translations);
-  const right = translateTeam(match.teams[rightIndex], translations);
+  const left = halfwidthAffiliation(translateTeam(match.teams[leftIndex], translations));
+  const right = halfwidthAffiliation(translateTeam(match.teams[rightIndex], translations));
   if (match.resultOutcomeMissing === true || match.scoreDetailMissing === true) {
     return `　${left}　　　${right}`;
   }
@@ -6708,8 +6706,8 @@ function formatList(matches) {
         return `${index + 1}. ${match.description} | ${left} ${score} ${right}`.trim();
       }
 
-      const left = match.teams[0] ? `${match.teams[0].name} (${match.teams[0].org})` : "TBD";
-      const right = match.teams[1] ? `${match.teams[1].name} (${match.teams[1].org})` : "TBD";
+      const left = match.teams[0] ? `${match.teams[0].name} (${halfwidthAffiliation(match.teams[0].org)})` : "TBD";
+      const right = match.teams[1] ? `${match.teams[1].name} (${halfwidthAffiliation(match.teams[1].org)})` : "TBD";
       return `${index + 1}. ${match.description} | ${left} ${match.overallScore || ""} ${right}`.trim();
     })
     .join("\n");
@@ -6728,15 +6726,15 @@ function formatText(matches) {
         const overallScore = missingScore ? "" : match.overallScore || "-";
         const formatCompetitor = (competitor) => competitor?.participantDetailMissing === true
           ? ""
-          : `${competitor?.name || "TBD"} (${competitor?.org || "-"})`;
+          : `${competitor?.name || "TBD"} (${halfwidthAffiliation(competitor?.org || "-")})`;
         lines.push(`[${index + 1}] ${match.description}`);
         lines.push(`${formatCompetitor(home)} ${overallScore} ${formatCompetitor(away)}`);
         if (gameScores) lines.push(`games: ${gameScores}`);
         return lines.join("\n");
       }
 
-      const left = match.teams[0] ? `${match.teams[0].name} (${match.teams[0].org})` : "TBD";
-      const right = match.teams[1] ? `${match.teams[1].name} (${match.teams[1].org})` : "TBD";
+      const left = match.teams[0] ? `${match.teams[0].name} (${halfwidthAffiliation(match.teams[0].org)})` : "TBD";
+      const right = match.teams[1] ? `${match.teams[1].name} (${halfwidthAffiliation(match.teams[1].org)})` : "TBD";
 
       lines.push(`[${index + 1}] ${match.description}`);
       lines.push(`${left} ${match.overallScore || "-"} ${right}`);
@@ -6749,7 +6747,7 @@ function formatText(matches) {
         const overallScore = missingScore ? "" : singles.overallScore || "-";
         const formatCompetitor = (competitor) => competitor?.participantDetailMissing === true
           ? ""
-          : `${competitor?.name || "TBD"} (${competitor?.org || "-"})`;
+          : `${competitor?.name || "TBD"} (${halfwidthAffiliation(competitor?.org || "-")})`;
         lines.push(
           `${singles.order}. ${formatCompetitor(home)} vs ${formatCompetitor(away)} | ${overallScore} | ${gameScores}`,
         );

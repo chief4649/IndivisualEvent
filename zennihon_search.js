@@ -4,9 +4,10 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { normalizeZennihonEventId } = require("./zennihon_live_results");
+const { halfwidthAffiliation } = require("./affiliation_display");
 
 const ZENNIHON_INDEX_FILE = "player-records-index/zennihon-singles.sqlite";
-const VERSION = 2;
+const VERSION = 3;
 const MAX_CAREER_GAP_YEARS = 2;
 const CATEGORIES = new Map([
   ["MS", "男子シングルス"], ["WS", "女子シングルス"],
@@ -255,9 +256,9 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
 }
 
 function publicPlayer(row) {
-  const affiliations = JSON.parse(row.affiliations);
+  const affiliations = JSON.parse(row.affiliations).map(({ event, orgs }) => ({ event, orgs: orgs.map(halfwidthAffiliation) }));
   return {
-    playerId: row.id, name: row.name, org: row.org, years: affiliations.map(({ event }) => event), affiliations,
+    playerId: row.id, name: row.name, org: halfwidthAffiliation(row.org), years: affiliations.map(({ event }) => event), affiliations,
     ...(row.entry_label ? { entryLabel: row.entry_label } : {}),
   };
 }

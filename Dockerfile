@@ -6,6 +6,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 COPY extract_individual_matches.js ./
+COPY affiliation_display.js ./
 COPY event_category_index.js ./
 COPY wtt_output_archive_proof.js ./
 COPY ettu_results.js ./

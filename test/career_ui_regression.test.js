@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const vm = require("node:vm");
+const { halfwidthAffiliation } = require("../affiliation_display");
 
 function readInlineFunctions(...names) {
   const html = fs.readFileSync(path.join(__dirname, "../public/index.html"), "utf8");
@@ -42,6 +43,7 @@ test("successful career search clears shared error and hides empty opponent org 
   const formatterEnd = server.indexOf("\nfunction getWinnerIndexFromOverallScore(", formatterStart);
   assert.ok(formatterStart >= 0 && formatterEnd > formatterStart);
   const formatterContext = vm.createContext({
+    halfwidthAffiliation,
     translatePlayerWithOrg: (name) => name,
     translateOrg: (org) => org,
     getCompetitorNameCandidates: () => [],
@@ -104,6 +106,44 @@ test("successful career search clears shared error and hides empty opponent org 
   assert.equal(requests[1].get("source"), "zennihon");
   assert.equal(requests[1].get("playerId"), "test-id");
   assert.equal(playerRecords.children[0].children[1].textContent, "所属：甲大学・乙クラブ");
+});
+
+test("the career organization filter uses raw labels even when two displayed affiliations look the same", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../server.js"), "utf8");
+  function sourceRange(startName, endName) {
+    const start = source.indexOf(`function ${startName}(`);
+    return source.slice(start, source.indexOf(`\nfunction ${endName}(`, start));
+  }
+  const context = vm.createContext({
+    halfwidthAffiliation,
+    translatePlayerWithOrg: (name) => name,
+    translateOrg: (org) => org,
+    getCompetitorNameCandidates: (p) => [p.name],
+    translatePlayerNameForRecord: (name) => name,
+    getNameTranslationCandidates: (name) => [name],
+    normalizePlayerTranslationKey: (name) => name,
+    buildPlayerRecordMatchGroups: (matches) => [{ matches }],
+  });
+  vm.runInContext([
+    sourceRange("getCompetitorDisplayNameForRecord", "getWinnerIndexFromOverallScore"),
+    sourceRange("formatGameScoresForRecord", "buildPlayerRecordLine"),
+    sourceRange("buildPlayerRecordLineFromRecord", "resolvePlayerRecordIndexedMatch"),
+    sourceRange("filterIndexedPlayerRecordEventsByOrgFilter", "getLegacyPlayerRecordShardName"),
+  ].join("\n"), context);
+  const match = context.materializePlayerRecordMatch({ documentCode: "WS2604", record: {
+    left: { name: "旧表示", org: "ＡＮＡ" }, right: { name: "旧表示", org: "ANA" }, leftIndex: 0, gameScores: ["11-9"],
+  } }, {});
+  assert.equal(match.line, "旧表示（ＡＮＡ）　9　旧表示（ANA）");
+  const orgFilter = { translatedName: "選択した選手", orgLabels: new Set(["ＡＮＡ"]), names: new Set(["PLAYER"]) };
+  const overrides = { playerOrgOverrides: { "PLAYER|ANA": "旧表示" } };
+  const result = context.filterIndexedPlayerRecordEventsByOrgFilter({ events: [{ matches: [match] }] }, orgFilter, overrides);
+  assert.equal(result.events.length, 1);
+  const filteredMatch = result.events[0].matches[0];
+  assert.equal(filteredMatch.line, "選択した選手（ＡＮＡ）　9　旧表示（ANA）");
+  const displayed = context.displayAffiliationsInRecordMatch(filteredMatch);
+  assert.equal(displayed.line, "選択した選手（ANA）　9　旧表示（ANA）");
+  assert.equal(displayed.documentCode, "WS2604");
+  assert.equal(displayed._displayLine, undefined);
 });
 
 test("career jump controls follow the result height and navigate to the career boundaries", () => {
