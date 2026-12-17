@@ -105,3 +105,23 @@ test("even a forced refresh cannot replace played team games with metadata or a 
   assert.equal(writeWttArchiveIfNotSmaller(archive, eventId, [correction]).written, true);
   assert.deepEqual(JSON.parse(fs.readFileSync(originalPath)), [correction]);
 });
+
+test("mixed-team totals include games awarded in an official walkover", async (t) => {
+  const { root, archive, originalPath } = makeArchives(t);
+  const match = finalMatch();
+  match.overallScore = "3-1";
+  match.singles[0].overallScore = "0-3 WO";
+  match.singles[0].competitors[0].irm = "WO";
+  match.singles[0].gameScores = ["0-11", "0-11", "0-11"];
+  match.singles.push({ ...match.singles[2], order: 4 });
+  fs.writeFileSync(originalPath, JSON.stringify([match]));
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-10T00:00:00Z") });
+  t.mock.method(globalThis, "fetch", async () => { throw new Error("network disabled for archive test"); });
+
+  const result = await getProcessedMatches({
+    source: "wtt", event: eventId, ja: true, originalWttOutput: true,
+    wttArchiveDir: archive, cacheDir: root, wttArchiveIndexPath: path.join(root, "archive-index.json"),
+  });
+  assert.match(renderOutput(result), /【8-4】/);
+  assert.equal(result.normalized[0].singles[0].overallScore, "0-3 WO");
+});

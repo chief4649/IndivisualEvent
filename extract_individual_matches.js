@@ -5422,17 +5422,11 @@ function isMixedTeamMatch(match) {
 }
 
 function getDisplayedOverallScoreValues(matchLike, leftIndex) {
-  const [rawLeft = "0", rawRight = "0"] = String(matchLike?.overallScore || "0-0").split("-");
-  if (leftIndex === 0) {
-    return {
-      left: Number(rawLeft) || 0,
-      right: Number(rawRight) || 0,
-    };
-  }
-  return {
-    left: Number(rawRight) || 0,
-    right: Number(rawLeft) || 0,
-  };
+  // Official scores can carry a result marker, for example "0-3 WO".
+  const [, rawLeft = "0", rawRight = "0"] = String(matchLike?.overallScore || "").match(/^\s*(\d+)\s*-\s*(\d+)(?=\s|[()]|$)/) || [];
+  const left = Number(rawLeft);
+  const right = Number(rawRight);
+  return leftIndex === 0 ? { left, right } : { left: right, right: left };
 }
 
 function getMixedTeamGameTotals(match, displayedTeams) {
