@@ -22,7 +22,7 @@ COPY archive_worker.js archive_worker_transport.js archive_worker_queue.js archi
 COPY import_ettu_history.js ./
 COPY update_wtt_event_indexes.js ./
 COPY export_zennihon_archives.js ./
-COPY zennihon_live_results.js ./
+COPY zennihon_live_results.js zennihon_search.js ./
 COPY export_wtt_archive.js ./
 COPY crawl_wtt_archives.js ./
 COPY fetch_wtt_calendar_dates.js ./
@@ -64,6 +64,7 @@ COPY --link player-records-index/event-records-manifest.json ./player-records-in
 
 RUN node -e 'for (const file of ["server.js", "crawl_wtt_archives.js"]) { const source = require("fs").readFileSync(file, "utf8"); for (const match of source.matchAll(/require\("(\.\/[^\"]+)"\)/g)) require.resolve(match[1]); }'
 RUN node --max-old-space-size=160 -r ./runtime_legacy_ittf_patch.js event_category_index.js
+RUN node --max-old-space-size=160 zennihon_search.js
 RUN node patch_version_info.js
 
 ENV NODE_ENV=production

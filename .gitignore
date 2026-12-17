@@ -9,4 +9,5 @@ node_modules/
 /wtt-output-archive-proofs/
 zennihon-records/
 player-records-index/head-to-head-rounds.json
+player-records-index/zennihon-singles.sqlite
 

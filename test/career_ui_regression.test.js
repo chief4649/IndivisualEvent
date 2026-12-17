@@ -65,13 +65,15 @@ test("successful career search clears shared error and hides empty opponent org 
   assert.equal(careerLine, "GIONIS（GRE）　5　");
 
   const playerRecords = createElement();
+  const playerRecordSource = { value: "wtt" };
   const statusMessages = [];
+  const requests = [];
   const context = vm.createContext({
     URLSearchParams, AbortController,
-    playerRecords,
+    playerRecords, playerRecordSource,
     document: { createElement },
     setStatus: (message) => statusMessages.push(message),
-    fetchWithTimeout: async () => ({ status: 200, ok: true }),
+    fetchWithTimeout: async (url) => { requests.push(new URL(url, "http://local").searchParams); return { status: 200, ok: true }; },
     readJsonResponse: async () => ({ events: [{ eventName: "GIONIS2013", matches: [
       { roundLabel: "R32", line: careerLine },
       { roundLabel: "R16", line: "PLAYER (A)　1-3　OTHER" },
@@ -93,6 +95,12 @@ test("successful career search clears shared error and hides empty opponent org 
   assert.doesNotMatch(match.children[1].textContent, /TBD/);
   assert.match(match.children[1].textContent, /GIONIS.*5/);
   assert.equal(group.children[2].children[1].textContent, "PLAYER (A)　1-3　OTHER");
+  assert.equal(requests[0].has("source"), false);
+
+  playerRecordSource.value = "zennihon";
+  await context.loadPlayerRecords({ name: "松島輝空", playerId: "test-id" });
+  assert.equal(requests[1].get("source"), "zennihon");
+  assert.equal(requests[1].get("playerId"), "test-id");
 });
 
 test("career jump controls follow the result height and navigate to the career boundaries", () => {

@@ -6,7 +6,7 @@ const { randomUUID } = require("node:crypto");
 const { isRecordEventId } = require("./record_archive_identity");
 
 const MAX_JOBS = 2048;
-const KINDS = new Set(["events", "crawl", "h2h", "audit", "names", "nightly"]);
+const KINDS = new Set(["events", "crawl", "h2h", "audit", "names", "zennihon", "nightly"]);
 const STATUSES = new Set(["running", "complete", "failed", "idle"]);
 const PHASES = new Set(["syncing", "processing", "publishing"]);
 
@@ -50,7 +50,7 @@ function createArchiveWorkerQueue(dataDir) {
   }
 
   function enqueue(kind, args = []) {
-    if (!["crawl", "h2h", "audit", "names"].includes(kind)) throw new Error("Invalid archive worker job");
+    if (!["crawl", "h2h", "audit", "names", "zennihon"].includes(kind)) throw new Error("Invalid archive worker job");
     const existing = data.jobs.find((job) => job.kind === kind);
     if (existing) return existing;
     if (data.jobs.length >= MAX_JOBS) throw new Error("Archive worker queue is full");

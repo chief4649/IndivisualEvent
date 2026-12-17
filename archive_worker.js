@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const readline = require("node:readline");
 const { spawn } = require("node:child_process");
 const { pipeline } = require("node:stream/promises");
-const { DELTA_DIR, SHARD_KINDS, fileStamp, listArchiveFiles, listShardDirectories, listChangedShardFiles } = require("./archive_worker_transport");
+const { DELTA_DIR, SHARD_KINDS, fileStamp, listArchiveFiles, listShardDirectories, listChangedShardFiles, isArchiveWorkerInputOnly } = require("./archive_worker_transport");
 
 const BASE = path.resolve(process.env.DATA_DIR || "/var/data");
 const WEB_BASE = path.join(BASE, ".record-worker", "current");
@@ -17,9 +17,8 @@ const COMMIT = process.env.RENDER_GIT_COMMIT || "";
 const STATE_FILE = path.join(BASE, ".archive-worker-state.json");
 const POLL_MS = 12_000;
 const RETRY_MS = 5 * 60_000;
-const VALID_KINDS = new Set(["events", "crawl", "h2h", "audit", "names"]);
+const VALID_KINDS = new Set(["events", "crawl", "h2h", "audit", "names", "zennihon"]);
 const NEVER_UPLOAD = /(^|\/)(?:\.env[^/]*|secrets?[^/]*|.*\.pem)$/i;
-const CONFIG_FILES = new Set(["rules.json", "translations.ja.json"]);
 
 function now() { return new Date(); }
 function sleep(ms) { return new Promise((resolve) => setTimeout(resolve, ms)); }
@@ -202,6 +201,7 @@ function commandFor(job) {
   if (job.kind === "h2h") return ["server.js", ["--build-head-to-head-index"]];
   if (job.kind === "audit") return ["server.js", ["--archive-worker-audit"]];
   if (job.kind === "names") return ["server.js", ["--archive-worker-names"]];
+  if (job.kind === "zennihon") return ["zennihon_search.js", []];
   return ["server.js", ["--archive-worker-events", "--event", job.eventIds.join(",")]];
 }
 async function runChild(job) {
@@ -256,12 +256,12 @@ async function publishChanges(baseline, state = {}) {
   const before = new Map(baseline.localFiles.map((f) => [f.name, f]));
   const changed = [];
   for (const file of files) {
-    if (NEVER_UPLOAD.test(file.name) || CONFIG_FILES.has(file.name)) continue;
+    if (NEVER_UPLOAD.test(file.name) || isArchiveWorkerInputOnly(file.name)) continue;
     if (before.get(file.name)?.stamp === file.stamp) continue;
     changed.push({ name: file.name, size: file.size, mtimeMs: file.mtimeMs, sha256: await digestFile(localPath(file.name)) });
   }
   const remaining = new Set(files.map((file) => file.name));
-  const remove = [...before.keys()].filter((name) => !remaining.has(name) && !CONFIG_FILES.has(name) &&
+  const remove = [...before.keys()].filter((name) => !remaining.has(name) && !isArchiveWorkerInputOnly(name) &&
     !/^(?:wtt|ittf)-records\//.test(name));
   const shards = await listShardDirectories(WEB_BASE);
   const replaceShards = new Set([...shards.dirs].filter(([name, stamp]) => baseline.shards.dirs.get(name) !== stamp).map(([name]) => name));

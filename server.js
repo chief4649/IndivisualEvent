@@ -37,6 +37,7 @@ const { runNightlyMatchCoverage, selectCoverageEvents } = require("./nightly_mat
 const { createMirrorSource } = require("./local_mirror");
 const { getPlayerIdentityAliases, getPlayerIdentityKey } = require("./player_identity_aliases");
 const { normalizeZennihonEventId, isZennihonLiveEvent } = require("./zennihon_live_results");
+const { createZennihonSearch, getZennihonInputRevision, ZENNIHON_INDEX_FILE } = require("./zennihon_search");
 const { buildEventCategoryIndex, readStoredEventCategories, writeStoredEventCategories } = require("./event_category_index");
 const compareNumericText = new Intl.Collator("en", { numeric: true }).compare;
 
@@ -118,6 +119,8 @@ const CACHE_DIR = path.join(DATA_DIR, ".cache");
 const EVENT_CATEGORY_INDEX_DIR = path.join(CACHE_DIR, "event-category-index");
 const BUNDLED_EVENT_CATEGORY_INDEX_DIR = path.join(__dirname, "event-category-index");
 const ZENNIHON_ARCHIVE_DIR = path.join(BASE_DATA_DIR, "zennihon-records");
+const BUNDLED_ZENNIHON_ARCHIVE_DIR = path.join(__dirname, "zennihon-records");
+const zennihonSearch = createZennihonSearch(path.join(DATA_DIR, ZENNIHON_INDEX_FILE), path.join(__dirname, ZENNIHON_INDEX_FILE));
 const WTT_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records");
 const WTT_SLIM_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records-slim");
 const ITTF_ARCHIVE_DIR = getEventArchiveDir(DATA_DIR, "ittf", "raw");
@@ -4012,6 +4015,10 @@ async function handleMatchOutput(requestUrl, response, options) {
       }
       result ||= await tryIsolatedMatchOutput(requestUrl, response, options);
     }
+    const liveStatus = result.payload?.meta?.zennihonLive?.status;
+    if ((liveStatus === "updated" || liveStatus === "partial") && result.payload.meta.fetchedMatches > 0) {
+      void reconcileZennihonSearchIndex();
+    }
     if (!response.destroyed) {
       const headers = options.source === "wtt"
         ? { "x-wtt-output-execution": result.isolated ? "isolated" : "web" }
@@ -4038,6 +4045,16 @@ async function handleMatchOutput(requestUrl, response, options) {
     }
     console.error("[match-output]", error?.stack || error);
     sendJson(response, 500, { error: createFriendlyErrorMessage(error) });
+  }
+}
+
+function handleZennihonSearchApi(kind, requestUrl, response) {
+  try {
+    const { status, payload } = zennihonSearch.query(kind, requestUrl.searchParams);
+    sendJson(response, status, payload);
+  } catch (error) {
+    console.warn("[zennihon-search]", error.message);
+    sendJson(response, 503, { error: "全日本の戦績を読み込めませんでした。時間をおいて再試行してください。" });
   }
 }
 
@@ -11016,6 +11033,9 @@ function startServer() {
         handleMatchOutputRequest(requestUrl, response);
       } else if (requestUrl.pathname === "/api/events/search") {
         handleEventSearchApi(requestUrl, response);
+      } else if (requestUrl.searchParams.get("source") === "zennihon") {
+        const kind = requestUrl.pathname.split("/").at(-1);
+        handleZennihonSearchApi(kind, requestUrl, response);
       } else if (requestUrl.pathname === "/api/players/search") {
         handlePlayerSearchApi(requestUrl, response);
       } else if (requestUrl.pathname === "/api/players/records") {
@@ -11094,6 +11114,16 @@ function startServer() {
 }
 
 async function prepareArchiveWorkerPublication(stageDir, files) {
+  if (files.includes(ZENNIHON_INDEX_FILE)) {
+    const index = createZennihonSearch(path.join(stageDir, ZENNIHON_INDEX_FILE));
+    try {
+      const revision = await getZennihonInputRevision(ZENNIHON_ARCHIVE_DIR, CACHE_DIR, BUNDLED_ZENNIHON_ARCHIVE_DIR);
+      if (files.length !== 1 || index.getRevision() !== revision) throw new Error("Invalid or stale All Japan index");
+    } finally {
+      index.close();
+    }
+    return;
+  }
   await rebindArchiveWorkerProofs({ stageDir, files, liveDir: DATA_DIR, bundledDir: __dirname });
   const manifestName = "player-records-index/player-search-names-manifest.json";
   const namesName = "player-records-index/player-search-names.json";
@@ -11113,6 +11143,16 @@ async function prepareArchiveWorkerPublication(stageDir, files) {
   clearWttRecordSnapshotCache();
   const signature = getPlayerSearchArchiveNameSignature(getWttRecordFileSnapshot());
   writeJsonFileAtomic(manifestPath, { ...manifest, signature });
+}
+
+async function reconcileZennihonSearchIndex() {
+  if (!archiveWorkerQueue || archiveWorkerQueue.state().jobs.some((job) => job.kind === "zennihon")) return;
+  try {
+    const revision = await getZennihonInputRevision(ZENNIHON_ARCHIVE_DIR, CACHE_DIR, BUNDLED_ZENNIHON_ARCHIVE_DIR);
+    if (zennihonSearch.getRevision() !== revision) archiveWorkerQueue.enqueue("zennihon");
+  } catch (error) {
+    console.warn("[archive-worker] All Japan index check failed:", error?.message || error);
+  }
 }
 
 function startArchiveWorkerReceiver() {
@@ -11137,6 +11177,7 @@ function startArchiveWorkerReceiver() {
     getEpoch: () => archiveWriteEpoch,
     prepare: prepareArchiveWorkerPublication,
     onPublish: (_release, changed) => {
+      if (changed.length === 1 && changed[0] === ZENNIHON_INDEX_FILE) return;
       playerSearchArchiveResultCache.clear();
       playerSearchArchiveIndexState.signature = "";
       healthPayloadCache = null;
@@ -11159,6 +11200,8 @@ function startArchiveWorkerReceiver() {
     console.error("[archive-worker] private receiver failed:", error?.message || error);
   });
   receiver.listen(port, HOST, () => console.log("[archive-worker] private receiver listening"));
+  void reconcileZennihonSearchIndex();
+  setInterval(reconcileZennihonSearchIndex, 60_000).unref();
 
   for (const [eventId, proof] of VERIFIED_WTT_ARCHIVE_RECOVERIES) {
     try {

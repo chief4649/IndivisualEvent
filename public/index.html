@@ -764,6 +764,12 @@
           <strong>戦績検索</strong>
         </summary>
         <div class="admin-content player-search-panel">
+          <label>大会区分
+            <select id="player-record-source">
+              <option value="wtt">国際大会</option>
+              <option value="zennihon">全日本（シングルス）</option>
+            </select>
+          </label>
           <label>
             選手名
             <input id="player-search-input" placeholder="wang / chuqin / 王楚欽">
@@ -789,6 +795,12 @@
           <strong>Head To Head</strong>
         </summary>
         <div class="admin-content player-search-panel">
+          <label>大会区分
+            <select id="head-to-head-source">
+              <option value="wtt">国際大会</option>
+              <option value="zennihon">全日本（シングルス）</option>
+            </select>
+          </label>
           <div class="head-to-head-form">
             <div class="row">
               <label>
@@ -937,6 +949,8 @@
       const mainSubmitButton = form.querySelector('button[type="submit"]');
       const headToHeadSummary = document.getElementById("head-to-head-summary");
       const headToHeadResults = document.getElementById("head-to-head-results");
+      const playerRecordSource = document.getElementById("player-record-source");
+      const headToHeadSource = document.getElementById("head-to-head-source");
       const eventField = form.elements.namedItem("event");
       const categorySelect = form.elements.namedItem("category");
       const genderField = form.elements.namedItem("gender");
@@ -965,6 +979,7 @@
       let selectedHeadToHeadPlayerA = null;
       let selectedHeadToHeadPlayerB = null;
       let headToHeadRequestId = 0;
+      let headToHeadController = null;
       let mainQueryRunning = false;
       let headToHeadRunning = false;
 
@@ -1260,7 +1275,7 @@
         }
 
         rows.forEach((item) => {
-          const lineText = `${item.name || ""}　${item.translatedName || "未登録"}`.trim();
+          const lineText = getPlayerCandidateLabel(item);
           const button = document.createElement("button");
           button.type = "button";
           button.className = "search-result";
@@ -1273,7 +1288,7 @@
 
           const meta = document.createElement("span");
           meta.className = "search-result-meta";
-          meta.textContent = item.registered ? "辞書登録あり" : "未登録";
+          meta.textContent = getPlayerCandidateDetails(item);
           button.appendChild(meta);
 
           button.addEventListener("click", () => {
@@ -1289,7 +1304,14 @@
       }
 
       function getPlayerCandidateLabel(item) {
+        if (item?.playerId) return item.name || "";
         return `${item?.name || ""}　${item?.translatedName || "未登録"}`.trim();
+      }
+
+      function getPlayerCandidateDetails(item) {
+        if (!item.playerId) return item.registered ? "辞書登録あり" : "未登録";
+        const years = (item.years || []).map((year) => `${year}年度`).join("、");
+        return [item.org || "所属不明", years, item.entryLabel].filter(Boolean).join("　");
       }
 
       function renderHeadToHeadPlayerCandidates(target, data) {
@@ -1314,7 +1336,7 @@
 
           const meta = document.createElement("span");
           meta.className = "search-result-meta";
-          meta.textContent = item.registered ? "辞書登録あり" : "未登録";
+          meta.textContent = getPlayerCandidateDetails(item);
           button.appendChild(meta);
 
           button.addEventListener("click", () => {
@@ -1323,16 +1345,18 @@
             headToHeadPlayerSearchControllers[target]?.abort();
             setBusy(resultsEl, false);
             const selected = {
+              playerId: item.playerId || "",
               name: item.name || "",
               translatedName: item.translatedName || "",
-              registered: Boolean(item.registered),
             };
             if (target === "a") {
               selectedHeadToHeadPlayerA = selected;
             } else {
               selectedHeadToHeadPlayerB = selected;
             }
-            inputEl.value = getPlayerCandidateLabel(item);
+            inputEl.value = item.playerId
+              ? [item.name, item.org, item.entryLabel].filter(Boolean).join("　")
+              : getPlayerCandidateLabel(item);
             resultsEl.innerHTML = "";
           });
 
@@ -1361,8 +1385,9 @@
           return;
         }
 
-        const cacheKey = query.toLocaleLowerCase();
-        const cached = headToHeadPlayerSearchCache.get(cacheKey);
+        const source = headToHeadSource.value;
+        const cacheKey = `${source}:${query.toLocaleLowerCase()}`;
+        const cached = source === "wtt" ? headToHeadPlayerSearchCache.get(cacheKey) : null;
         if (cached) {
           renderHeadToHeadPlayerCandidates(target, cached);
           setBusy(resultsEl, false);
@@ -1375,7 +1400,7 @@
         headToHeadPlayerSearchControllers[target] = controller;
         try {
           const response = await fetchWithTimeout(
-            `/api/players/search?q=${encodeURIComponent(query)}&limit=20`,
+            `/api/players/search?q=${encodeURIComponent(query)}&limit=20${source === "zennihon" ? "&source=zennihon" : ""}`,
             { signal: controller.signal },
           );
           const data = await readJsonResponse(response, "Head To Head の選手候補の読み込みに失敗しました。");
@@ -1383,7 +1408,7 @@
             throw new Error(data.error || "Head To Head の選手候補の読み込みに失敗しました。");
           }
           if (!isCurrent()) return;
-          headToHeadPlayerSearchCache.set(cacheKey, data);
+          if (source === "wtt") headToHeadPlayerSearchCache.set(cacheKey, data);
           renderHeadToHeadPlayerCandidates(target, data);
         } catch (error) {
           if (error?.name === "AbortError") {
@@ -1520,6 +1545,10 @@
           eventLimit: fullButton ? "200" : "20",
           matchLimit: "2000",
         });
+        if (playerRecordSource.value === "zennihon") {
+          params.set("source", "zennihon");
+          params.set("playerId", item?.playerId || "");
+        }
         try {
           const deadline = Date.now() + 15 * 60 * 1000;
           while (Date.now() < deadline) {
@@ -1636,21 +1665,35 @@
         });
       }
 
+      function clearHeadToHeadResults() {
+        headToHeadRequestId += 1;
+        headToHeadController?.abort();
+        headToHeadController = null;
+        headToHeadRunning = false;
+        headToHeadRun.disabled = false;
+        headToHeadSummary.replaceChildren();
+        headToHeadResults.replaceChildren();
+        setBusy(headToHeadResults, false);
+      }
+
       async function loadHeadToHead() {
         if (headToHeadRunning) return;
+        const domestic = headToHeadSource.value === "zennihon";
         const playerA = selectedHeadToHeadPlayerA?.name || headToHeadPlayerA.value.trim();
         const playerB = selectedHeadToHeadPlayerB?.name || headToHeadPlayerB.value.trim();
         headToHeadSummary.innerHTML = "";
         headToHeadResults.innerHTML = "";
-        if (!playerA || !playerB) {
+        if (!playerA || !playerB || (domestic && (!selectedHeadToHeadPlayerA?.playerId || !selectedHeadToHeadPlayerB?.playerId))) {
           const empty = document.createElement("div");
           empty.className = "player-search-empty";
-          empty.textContent = "選手名を2人入力してください。";
+          empty.textContent = domestic ? "全日本の選手候補から2人選んでください。" : "選手名を2人入力してください。";
           headToHeadResults.appendChild(empty);
           return;
         }
 
         const requestId = ++headToHeadRequestId;
+        const controller = new AbortController();
+        headToHeadController = controller;
         headToHeadRunning = true;
         headToHeadRun.disabled = true;
         const loading = makeLoadingStatus("直接対戦を読み込んでいます。");
@@ -1659,6 +1702,11 @@
 
         try {
           const params = new URLSearchParams({ playerA, playerB });
+          if (domestic) {
+            params.set("source", "zennihon");
+            params.set("playerAId", selectedHeadToHeadPlayerA.playerId);
+            params.set("playerBId", selectedHeadToHeadPlayerB.playerId);
+          }
           if (selectedHeadToHeadPlayerA?.translatedName && selectedHeadToHeadPlayerA.translatedName !== "未登録") {
             params.set("translatedA", selectedHeadToHeadPlayerA.translatedName);
           }
@@ -1670,11 +1718,12 @@
             try {
               const data = await requestHeadToHeadData(params, (message) => {
                 if (requestId === headToHeadRequestId) loading.textContent = message;
-              });
+              }, controller.signal);
               if (requestId !== headToHeadRequestId) return;
               renderHeadToHead(data);
               return;
             } catch (error) {
+              if (requestId !== headToHeadRequestId) return;
               lastError = error;
               const message = String(error?.message || "");
               const transient = error?.status === 503 || message.includes("APIではなくHTML") || message.includes("通信がタイムアウト");
@@ -1688,6 +1737,7 @@
           }
           throw lastError || new Error("Head To Head の読み込みに失敗しました。");
         } catch (error) {
+          if (requestId !== headToHeadRequestId) return;
           headToHeadResults.innerHTML = "";
           const empty = document.createElement("div");
           empty.className = "player-search-empty";
@@ -1695,9 +1745,12 @@
           headToHeadResults.appendChild(empty);
           throw error;
         } finally {
-          headToHeadRunning = false;
-          headToHeadRun.disabled = false;
-          if (requestId === headToHeadRequestId) setBusy(headToHeadResults, false);
+          if (requestId === headToHeadRequestId) {
+            headToHeadRunning = false;
+            headToHeadController = null;
+            headToHeadRun.disabled = false;
+            setBusy(headToHeadResults, false);
+          }
         }
       }
 
@@ -1720,7 +1773,8 @@
         playerSearchResults.replaceChildren(makeLoadingStatus("選手候補を検索しています。"));
         setBusy(playerSearchResults, true);
         try {
-          const response = await fetchWithTimeout(`/api/players/search?q=${encodeURIComponent(query)}`);
+          const source = playerRecordSource.value;
+          const response = await fetchWithTimeout(`/api/players/search?q=${encodeURIComponent(query)}${source === "zennihon" ? "&source=zennihon" : ""}`);
           const data = await readJsonResponse(response, "選手名候補の読み込みに失敗しました。");
           if (!response.ok) throw new Error(data.error || "選手名候補の読み込みに失敗しました。");
           if (requestId !== playerSearchRequestId) return;
@@ -1940,10 +1994,10 @@
         }
       }
 
-      async function requestHeadToHeadData(params, onProgress = () => {}) {
+      async function requestHeadToHeadData(params, onProgress = () => {}, signal) {
         const startParams = new URLSearchParams(params);
-        startParams.set("async", "1");
-        const startResponse = await fetchWithTimeout(`/api/head-to-head?${startParams.toString()}`, {}, 10000);
+        if (startParams.get("source") !== "zennihon") startParams.set("async", "1");
+        const startResponse = await fetchWithTimeout(`/api/head-to-head?${startParams.toString()}`, { signal }, 10000);
         const startData = await readJsonResponse(startResponse, "Head To Head の読み込みに失敗しました。");
         if (startResponse.status !== 202) {
           if (!startResponse.ok) {
@@ -1969,7 +2023,7 @@
           await new Promise((resolve) => setTimeout(resolve, pollDelay));
           pollDelay = Math.min(3000, pollDelay * 2);
           try {
-            const response = await fetchWithTimeout(`/api/head-to-head?${jobParams.toString()}`, {}, 10000);
+            const response = await fetchWithTimeout(`/api/head-to-head?${jobParams.toString()}`, { signal }, 10000);
             const data = await readJsonResponse(response, "Head To Head の読み込みに失敗しました。");
             if (response.status === 202) {
               continue;
@@ -2413,6 +2467,20 @@
         }
       });
 
+      playerRecordSource.addEventListener("change", () => {
+        playerRecordsRequestId += 1;
+        playerRecordsController?.abort();
+        playerRecords.replaceChildren();
+        setBusy(playerRecords, false);
+        loadPlayerSearchResults().catch(reportBackgroundError);
+      });
+
+      headToHeadSource.addEventListener("change", () => {
+        clearHeadToHeadResults();
+        headToHeadPlayerA.value = "";
+        headToHeadPlayerB.value = "";
+        for (const side of ["a", "b"]) loadHeadToHeadPlayerCandidates(side).catch(reportBackgroundError);
+      });
       playerSearchInput.addEventListener("input", () => {
         playerRecordsRequestId += 1;
         playerRecords.innerHTML = "";
@@ -2427,18 +2495,22 @@
       });
 
       headToHeadPlayerA.addEventListener("input", () => {
+        if (headToHeadSource.value === "zennihon") clearHeadToHeadResults();
         loadHeadToHeadPlayerCandidates("a").catch(reportBackgroundError);
       });
 
       headToHeadPlayerB.addEventListener("input", () => {
+        if (headToHeadSource.value === "zennihon") clearHeadToHeadResults();
         loadHeadToHeadPlayerCandidates("b").catch(reportBackgroundError);
       });
 
       headToHeadPlayerA.addEventListener("focus", () => {
+        if (selectedHeadToHeadPlayerA?.playerId) return;
         loadHeadToHeadPlayerCandidates("a").catch(reportBackgroundError);
       });
 
       headToHeadPlayerB.addEventListener("focus", () => {
+        if (selectedHeadToHeadPlayerB?.playerId) return;
         loadHeadToHeadPlayerCandidates("b").catch(reportBackgroundError);
       });
 

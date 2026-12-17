@@ -301,6 +301,48 @@ test("H2H starts without a health preflight, deduplicates and releases the butto
   }
 });
 
+test("All Japan H2H uses selected entrants and does not render a response from a previous source", async () => {
+  const { get, context, run } = setup();
+  const scope = get("head-to-head-source");
+  scope.value = "zennihon";
+  const requests = [];
+  const pending = deferred();
+  context.fetchWithTimeout = (url, { signal }) => {
+    const request = new URL(url, "http://local");
+    requests.push({ request, signal });
+    if (request.pathname === "/api/head-to-head") return pending.promise;
+    const q = request.searchParams.get("q");
+    return Promise.resolve({ status: 200, ok: true, data: { results: [
+      { playerId: q, name: q, org: "所属A", years: ["2025"] },
+    ] } });
+  };
+  context.readJsonResponse = async (response) => response.data;
+
+  for (const [side, name] of [["a", "選手A"], ["b", "選手B"]]) {
+    const input = get(`head-to-head-player-${side}`);
+    input.value = name;
+    await run(`loadHeadToHeadPlayerCandidates("${side}")`);
+    const candidate = get(`head-to-head-player-${side}-results`).children[0];
+    assert.match(candidate.children[1].textContent, /所属A.*2025年度/);
+    candidate.click();
+    input.dispatch("focus");
+  }
+  const result = run("loadHeadToHead()");
+  assert.equal(requests.length, 3);
+  assert.ok(requests.every(({ request }) => request.searchParams.get("source") === "zennihon"));
+  const { request, signal } = requests.at(-1);
+  assert.deepEqual([request.searchParams.get("playerAId"), request.searchParams.get("playerBId")], ["選手A", "選手B"]);
+  assert.equal(request.searchParams.has("async"), false);
+  scope.value = "wtt";
+  scope.dispatch("change");
+  assert.equal(signal.aborted, true);
+  pending.resolve({ status: 200, ok: true, data: { events: [], summary: { totalMatches: 3 } } });
+  await result;
+  assert.equal(get("head-to-head-summary").children.length, 0);
+  assert.equal(get("head-to-head-results").children.length, 0);
+  assert.equal(get("head-to-head-run").disabled, false);
+});
+
 test("new career search cancels the previous request and renders only the new results", async () => {
   const {get, context, run} = setup();
   let previousSignal;

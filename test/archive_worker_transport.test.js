@@ -10,6 +10,7 @@ const crypto = require("node:crypto");
 const { promisify } = require("node:util");
 const execFile = promisify(require("node:child_process").execFile);
 const { initializeArchiveRoot, listArchiveFiles, createArchiveWorkerTransport } = require("../archive_worker_transport");
+const { ZENNIHON_INDEX_FILE } = require("../zennihon_search");
 
 async function fixture(t) {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "archive-worker-"));
@@ -75,6 +76,39 @@ test("uploaded file becomes visible only after commit", async (t) => {
   assert.equal(await fs.readFile(path.join(root, "wtt-records", "3216.json"), "utf8"), "keep-original");
   assert.equal(Math.trunc((await fs.stat(path.join(root, entry.name))).mtimeMs), entry.mtimeMs);
   assert.equal(await fs.readFile(path.join(dataDir, entry.name), "utf8"), "old-index");
+});
+
+test("All Japan archives and live snapshots are read-only worker inputs and survive publication", async (t) => {
+  const { dataDir, root, request } = await fixture(t);
+  const archive = "zennihon-records/2025.json";
+  const live = ".cache/zennihon-live-2026.json";
+  for (const [name, content] of [[archive, "archive"], [live, "live"]]) {
+    await fs.mkdir(path.dirname(path.join(dataDir, name)), { recursive: true });
+    await fs.writeFile(path.join(dataDir, name), content);
+  }
+  const before = await listArchiveFiles(root, dataDir);
+  function entry(name, contents) {
+    const bytes = Buffer.from(contents);
+    return { name, size: bytes.length, mtimeMs: Date.now(), sha256: crypto.createHash("sha256").update(bytes).digest("hex") };
+  }
+  for (const [name, content] of [[archive, "archive"], [live, "live"]]) {
+    const file = before.files.find((f) => f.name === name);
+    const download = await request("GET", `/file?name=${encodeURIComponent(name)}&stamp=${encodeURIComponent(file.stamp)}`);
+    assert.equal(download.status, 200);
+    assert.equal(download.body.toString(), content);
+    assert.equal((await request("POST", "/stage", { revision: before.revision, files: [entry(name, "replace")], remove: [] })).status, 400);
+    assert.equal((await request("POST", "/stage", { revision: before.revision, files: [], remove: [name] })).status, 400);
+  }
+  const index = entry(ZENNIHON_INDEX_FILE, "new-index");
+  const stage = await request("POST", "/stage", { revision: before.revision, files: [index], remove: [] });
+  assert.equal(stage.status, 200);
+  const { id } = JSON.parse(stage.body);
+  assert.equal(await request.upload(`/stage/file?id=${id}&name=${encodeURIComponent(index.name)}`, Buffer.from("new-index")), 200);
+  assert.equal((await request("POST", "/commit", { id })).status, 200);
+  assert.equal(await fs.readFile(path.join(root, index.name), "utf8"), "new-index");
+  assert.equal(await fs.readFile(path.join(root, live), "utf8"), "live");
+  assert.equal(await fs.readFile(path.join(dataDir, archive), "utf8"), "archive");
+  assert.ok((await listArchiveFiles(root, dataDir)).files.some((f) => f.name === archive));
 });
 
 test("a separate worker mirrors config, preserves originals and publishes changed and retired indexes", async (t) => {

@@ -8,6 +8,8 @@ const { execFile, spawn } = require("node:child_process");
 const { pipeline } = require("node:stream/promises");
 const { Transform } = require("node:stream");
 const { promisify } = require("node:util");
+const { normalizeZennihonEventId } = require("./zennihon_live_results");
+const { ZENNIHON_INDEX_FILE } = require("./zennihon_search");
 
 const execFileAsync = promisify(execFile);
 
@@ -24,10 +26,25 @@ const MAX_FILES = 30000;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 1900 * 1024 * 1024;
 
+function isZennihonInput(name, prefix) {
+  if (typeof name !== "string" || !name.startsWith(prefix) || !name.endsWith(".json")) return false;
+  const event = name.slice(prefix.length, -5);
+  return Boolean(event) && !event.includes("/") && normalizeZennihonEventId(event) === event;
+}
+
+function isOutsideGenerationInput(name) {
+  return CONFIG_FILES.has(name) || isZennihonInput(name, "zennihon-records/");
+}
+
+function isArchiveWorkerInputOnly(name) {
+  return isOutsideGenerationInput(name) || isZennihonInput(name, ".cache/zennihon-live-");
+}
+
 function safeName(name) {
   if (typeof name !== "string" || !name || name.length > 512 || name.includes("\\") || name.startsWith("/")) return false;
   const parts = name.split("/");
   if (parts.some((part) => !part || part === "." || part === ".." || !/^[A-Za-z0-9._-]+$/.test(part))) return false;
+  if (name === ZENNIHON_INDEX_FILE || isZennihonInput(name, ".cache/zennihon-live-")) return true;
   if (parts.length === 1) return ROOT_FILES.has(name);
   if (parts[0] === ".cache") return (CACHE_FILES.has(name) && parts.length === 2) || (CACHE_DIRS.has(parts.slice(0, 2).join("/")) && parts.length > 2);
   if (!ROOT_DIRS.has(parts[0]) || parts.length < 2) return false;
@@ -143,6 +160,14 @@ async function listArchiveFiles(root, configRoot = root) {
   for (const config of CONFIG_FILES) {
     const full = path.join(configRoot, config);
     try { const st = await fsp.lstat(full); if (st.isFile() && !st.isSymbolicLink()) entries.push({ name: config, full }); } catch (e) { if (e.code !== "ENOENT") throw e; }
+  }
+  const zennihonDir = path.join(configRoot, "zennihon-records");
+  const zennihonStat = await fsp.lstat(zennihonDir).catch((error) => { if (error.code !== "ENOENT") throw error; });
+  if (zennihonStat?.isDirectory()) {
+    for (const entry of await fsp.readdir(zennihonDir, { withFileTypes: true })) {
+      const name = `zennihon-records/${entry.name}`;
+      if (entry.isFile() && isOutsideGenerationInput(name)) entries.push({ name, full: path.join(zennihonDir, entry.name) });
+    }
   }
   entries.sort((a, b) => a.name.localeCompare(b.name));
   const files = [];
@@ -264,8 +289,8 @@ function createArchiveWorkerTransport(options) {
       }
       if (req.method === "GET" && url.pathname === "/file") {
         const name = url.searchParams.get("name"); const stamp = url.searchParams.get("stamp");
-        if (!safeName(name) && !CONFIG_FILES.has(name)) throw httpError(400, "invalid archive name");
-        const source = CONFIG_FILES.has(name) ? base : await fsp.realpath(current);
+        if (!safeName(name) && !isOutsideGenerationInput(name)) throw httpError(400, "invalid archive name");
+        const source = isOutsideGenerationInput(name) ? base : await fsp.realpath(current);
         const { file } = await checkedFile(source, name);
         const handle = await fsp.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
         try {
@@ -295,7 +320,7 @@ function createArchiveWorkerTransport(options) {
           const replaceShards = new Set(replacementList);
           const desired = new Map(); let total = 0;
           for (const f of body.files) {
-            if (!f || !safeName(f.name) || CONFIG_FILES.has(f.name) || desired.has(f.name) || !Number.isSafeInteger(f.size) || f.size < 0 || f.size > maxFileBytes || !Number.isFinite(f.mtimeMs) || !/^[a-f0-9]{64}$/.test(f.sha256)) throw httpError(400, "invalid file entry");
+            if (!f || !safeName(f.name) || isArchiveWorkerInputOnly(f.name) || desired.has(f.name) || !Number.isSafeInteger(f.size) || f.size < 0 || f.size > maxFileBytes || !Number.isFinite(f.mtimeMs) || !/^[a-f0-9]{64}$/.test(f.sha256)) throw httpError(400, "invalid file entry");
             const relative = path.relative(DELTA_DIR, f.name);
             if (SHARD_KINDS.includes(relative.split(path.sep)[0]) && !replaceShards.has(path.dirname(relative))) {
               throw httpError(400, "a shard upload must replace its event directory");
@@ -305,9 +330,9 @@ function createArchiveWorkerTransport(options) {
             desired.set(f.name, f);
           }
           const removed = new Set(body.remove);
-          if ([...removed].some((n) => !safeName(n) || /^(?:wtt|ittf)-records\//.test(n)) ||
+          if ([...removed].some((n) => !safeName(n) || isArchiveWorkerInputOnly(n) || /^(?:wtt|ittf)-records\//.test(n)) ||
               removed.size !== body.remove.length || [...removed].some((n) => desired.has(n))) throw httpError(400, "invalid removals");
-          const unchanged = manifest.files.filter((f) => !CONFIG_FILES.has(f.name) && !desired.has(f.name) && !removed.has(f.name));
+          const unchanged = manifest.files.filter((f) => !isOutsideGenerationInput(f.name) && !desired.has(f.name) && !removed.has(f.name));
           if (unchanged.length + desired.size > maxFiles || total + unchanged.reduce((sum, f) => sum + f.size, 0) > maxTotalBytes) {
             throw httpError(413, "generation exceeds disk bound");
           }
@@ -420,5 +445,5 @@ function createArchiveWorkerTransport(options) {
 
 module.exports = {
   DELTA_DIR, SHARD_KINDS, fileStamp, initializeArchiveRoot, listArchiveFiles, listShardDirectories,
-  listChangedShardFiles, createArchiveWorkerTransport,
+  listChangedShardFiles, createArchiveWorkerTransport, isArchiveWorkerInputOnly,
 };
