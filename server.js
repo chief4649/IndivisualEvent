@@ -4199,6 +4199,14 @@ function setPlayerSearchArchiveIndexState(indexState) {
   playerSearchArchiveIndexState.building = null;
 }
 
+function getPlayerSearchArchiveNameSignature(snapshot) {
+  const hash = crypto.createHash("sha256").update(`${process.env.RENDER_GIT_COMMIT || ""}\n`);
+  for (const file of snapshot) {
+    hash.update(JSON.stringify([file.storageKey, file.parseFilePath, file.parseSize, file.parseMtimeMs])).update("\n");
+  }
+  return hash.digest("hex");
+}
+
 function readPlayerSearchArchiveNameIndexFromDisk(signature) {
   try {
     const manifest = JSON.parse(fs.readFileSync(PLAYER_SEARCH_ARCHIVE_NAME_INDEX_MANIFEST_PATH, "utf8"));
@@ -4452,7 +4460,7 @@ async function collectPlayerSearchArchiveCandidates(query, translations, limit) 
   }
 
   const snapshot = getWttRecordFileSnapshot();
-  const signature = getPlayerRecordCacheSignature(snapshot);
+  const signature = getPlayerSearchArchiveNameSignature(snapshot);
   const cacheKey = `${signature}::${normalizedQuery}`;
   const cached = playerSearchArchiveResultCache.get(cacheKey);
   if (cached && Date.now() - cached.builtAt < PLAYER_SEARCH_ARCHIVE_RESULT_CACHE_TTL_MS) {
@@ -11076,6 +11084,28 @@ function startServer() {
   });
 }
 
+async function prepareArchiveWorkerPublication(stageDir, files) {
+  await rebindArchiveWorkerProofs({ stageDir, files, liveDir: DATA_DIR, bundledDir: __dirname });
+  const manifestName = "player-records-index/player-search-names-manifest.json";
+  const namesName = "player-records-index/player-search-names.json";
+  if (!files.includes(manifestName) && !files.includes(namesName)) return;
+  if (files.length !== 2 || !files.includes(manifestName) || !files.includes(namesName)) {
+    throw new Error("The player-name index must be published together, without record changes");
+  }
+  const manifestPath = path.join(stageDir, manifestName);
+  const manifest = readJsonFileSafe(manifestPath);
+  const names = readJsonFileSafe(path.join(stageDir, namesName));
+  if (manifest?.version !== PLAYER_SEARCH_ARCHIVE_NAME_INDEX_VERSION ||
+      !Array.isArray(names) || names.length === 0 || manifest.nameCount !== names.length) {
+    throw new Error("Invalid player-name index publication");
+  }
+  // The transfer checks the source revision before swapping the files. Bind the
+  // unchanged input snapshot to the Web's stat metadata, not the other disk's.
+  clearWttRecordSnapshotCache();
+  const signature = getPlayerSearchArchiveNameSignature(getWttRecordFileSnapshot());
+  writeJsonFileAtomic(manifestPath, { ...manifest, signature });
+}
+
 function startArchiveWorkerReceiver() {
   const port = Number(process.env.ARCHIVE_WORKER_PORT || 3101);
   const receiver = http.createServer(createArchiveWorkerTransport({
@@ -11096,9 +11126,7 @@ function startArchiveWorkerReceiver() {
       headToHeadQueryWorker?.pending.size || backfill5000Promise || translationsSyncPromise ||
       getEttuHistoryImportPid(BASE_DATA_DIR)),
     getEpoch: () => archiveWriteEpoch,
-    prepare: (stageDir, files) => rebindArchiveWorkerProofs({
-      stageDir, files, liveDir: DATA_DIR, bundledDir: __dirname,
-    }),
+    prepare: prepareArchiveWorkerPublication,
     onPublish: (_release, changed) => {
       playerSearchArchiveResultCache.clear();
       playerSearchArchiveIndexState.signature = "";
@@ -11696,9 +11724,8 @@ async function runArchiveWorkerEventsCli() {
 }
 
 async function runArchiveWorkerNamesCli() {
-  ensureRuntimeFiles();
   const snapshot = getWttRecordFileSnapshot();
-  await buildPlayerSearchArchiveNameIndex(snapshot, getPlayerRecordCacheSignature(snapshot), { strict: true });
+  await buildPlayerSearchArchiveNameIndex(snapshot, getPlayerSearchArchiveNameSignature(snapshot), { strict: true });
 }
 
 async function runArchiveWorkerAuditCli() {
