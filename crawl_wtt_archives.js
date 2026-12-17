@@ -530,6 +530,8 @@ function markCrawlSkipped(candidate, reason) {
   if (
     reasonText === "not_finished" ||
     reasonText === "zero_matches" ||
+    reasonText === "unusable_payload" ||
+    reasonText === "missing_team_score_details" ||
     reasonText.startsWith("smaller_payload:") ||
     reasonText.startsWith("error:") ||
     reasonText.startsWith("result_date_outside_event_window:") ||
@@ -768,7 +770,9 @@ async function archiveEvent(candidate, args) {
     return {
       eventId: candidate.eventId,
       status: "skipped",
-      reason: `${archiveWrite.reason}:${archiveWrite.nextCount}<${archiveWrite.existingCount}`,
+      reason: archiveWrite.reason === "smaller_payload"
+        ? `${archiveWrite.reason}:${archiveWrite.nextCount}<${archiveWrite.existingCount}`
+        : archiveWrite.reason,
     };
   }
 

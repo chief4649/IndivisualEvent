@@ -34,3 +34,31 @@ test("3378 fetches current ITTF results while the event is in progress and retai
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("3378 explicit refresh retains saved rubbers on an upstream error or a same-count header response", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-10T00:00:00Z") });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "xtresults-refresh-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const archive = path.join(dir, "3378.json");
+  const index = path.join(dir, "index.json");
+  const payload = require("./fixtures/3378-team.json");
+  const stored = JSON.stringify(payload.map(normalizeOfficialResultItem));
+  const headers = payload.map(({ eventId, documentCode, subEventType, fullResults, startDateLocal }) =>
+    ({ eventId, documentCode, subEventType, fullResults, startDateLocal, match_card: null }));
+  fs.writeFileSync(archive, stored);
+  fs.writeFileSync(index, JSON.stringify({ 3378: { archived: true } }));
+  let count = 0;
+  t.mock.method(globalThis, "fetch", async () => ++count === 1
+    ? new Response("", { status: 500 })
+    : new Response(JSON.stringify(headers)));
+
+  for (const responseCount of [1, 2]) {
+    const result = await fetchOfficialResultsCached("wtt", "3378", 1200, dir, true, {
+      originalWttOutput: true, wttArchiveDir: dir, wttArchiveIndexPath: index,
+    });
+    assert.equal(count, responseCount);
+    assert.equal(result[0].singles.length, 4);
+    assert.ok(result[0].singles.every((single) => single.gameScores.length > 0));
+    assert.equal(fs.readFileSync(archive, "utf8"), stored);
+  }
+});

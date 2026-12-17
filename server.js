@@ -55,6 +55,7 @@ const {
   getWttOutputArchiveSignature,
   getWttEventLifecycleMeta,
   getProcessedMatches,
+  hasVerifiedWttArchiveDamage,
   inferGender,
   normalizeOfficialResultItem,
   normalizePreNormalizedMatch,
@@ -67,6 +68,7 @@ const {
   readTranslations,
   readWttDateIndex,
   renderOutput,
+  restoreWttArchiveFromVerifiedCopy,
   translateRoundJa,
   translateRoundJaForMatch,
 } = require("./extract_individual_matches");
@@ -159,6 +161,13 @@ const HEAD_TO_HEAD_DELTA_INDEX_MANIFEST_PATH = path.join(PLAYER_RECORDS_INDEX_DI
 const HEAD_TO_HEAD_DELTA_PAIR_SHARDS_DIR = path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, "pairs");
 const WTT_CRAWL_STATUS_PATH = path.join(DATA_DIR, "wtt-crawl-status.json");
 const MATCH_COVERAGE_STATUS_PATH = path.join(CACHE_DIR, "match-coverage-status.json");
+const VERIFIED_WTT_ARCHIVE_RECOVERIES = new Map([
+  // ITTF Chengdu 2026: 106 original document codes and the saved scorecards, including 422 rubbers.
+  ["3378", {
+    original: { bytes: 32439, sha256: "bba0a932d10739a025a08b4313fd31cd4b7338b050d1a9cbd401692c0582b6e0" },
+    verified: { bytes: 358160, sha256: "8a7099011f0309d4a30952e129fc804e0f91175c632b5e56b816eabe5297221a" },
+  }],
+]);
 const PLAYER_RECORD_MATCH_SHARDS_DIR = path.join(PLAYER_RECORDS_INDEX_DIR, "player-record-match-shards");
 const BUNDLED_HEAD_TO_HEAD_PLAYER_INDEX_PATH = path.join(BUNDLED_PLAYER_RECORDS_INDEX_DIR, "head-to-head-players.json");
 const BUNDLED_HEAD_TO_HEAD_PAIR_SHARDS_DIR = path.join(BUNDLED_PLAYER_RECORDS_INDEX_DIR, "head-to-head-pairs");
@@ -11151,6 +11160,14 @@ function startArchiveWorkerReceiver() {
   });
   receiver.listen(port, HOST, () => console.log("[archive-worker] private receiver listening"));
 
+  for (const [eventId, proof] of VERIFIED_WTT_ARCHIVE_RECOVERIES) {
+    try {
+      if (hasVerifiedWttArchiveDamage(WTT_ARCHIVE_DIR, eventId, proof)) archiveWorkerQueue.addEvents([eventId]);
+    } catch (error) {
+      console.warn(`[archive-worker] recovery enqueue ${eventId}:`, error?.message || error);
+    }
+  }
+
   const enqueueAudit = () => {
     try {
       archiveWorkerQueue.enqueue("audit");
@@ -11719,7 +11736,12 @@ async function runArchiveWorkerEventsCli() {
   const { eventIds } = parsePlayerRecordEventIndexArgs(process.argv.slice(2));
   ensureRuntimeFiles();
   for (const eventId of eventIds || []) {
-    if (isRecordEventId(eventId)) await buildDerivedIndexesForFinishedWttEvent(eventId, { requireHeadToHead: true });
+    if (!isRecordEventId(eventId)) continue;
+    const recovery = VERIFIED_WTT_ARCHIVE_RECOVERIES.get(eventId);
+    if (recovery && restoreWttArchiveFromVerifiedCopy(WTT_ARCHIVE_DIR, WTT_SLIM_ARCHIVE_DIR, eventId, recovery)) {
+      console.info(`[official-archive-recovery] ${eventId}: restored saved scorecards and retained the damaged source`);
+    }
+    await buildDerivedIndexesForFinishedWttEvent(eventId, { requireHeadToHead: true });
   }
 }
 

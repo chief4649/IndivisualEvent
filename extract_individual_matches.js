@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-const { randomBytes } = require("node:crypto");
+const { createHash, randomBytes } = require("node:crypto");
 const { applyWttEventMetadataOverride } = require("./wtt_event_metadata_overrides");
 const { fetchEttuOfficialResults } = require("./ettu_results");
 const { getEttuHistoryEvent } = require("./ettu_history_registry");
@@ -1703,20 +1703,98 @@ async function readWttOriginalCategories(eventId, options) {
   return [...seen.values()];
 }
 
-function writeWttJsonAtomically(filePath, payload) {
+function writeWttFileAtomically(filePath, bytes) {
   ensureDir(path.dirname(filePath));
   // An isolated output may be killed while writing. Keep the last published file intact.
   const tempPath = `${filePath}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tempPath, JSON.stringify(payload, null, 2) + "\n", { encoding: "utf8", flag: "wx" });
+    fs.writeFileSync(tempPath, bytes, { flag: "wx" });
     fs.renameSync(tempPath, filePath);
   } finally {
     fs.rmSync(tempPath, { force: true });
   }
 }
 
+function writeWttJsonAtomically(filePath, payload) {
+  writeWttFileAtomically(filePath, JSON.stringify(payload, null, 2) + "\n");
+}
+
 function writeWttArchive(archiveDir, eventId, payload) {
   writeWttJsonAtomically(getWttArchivePath(archiveDir, eventId), payload);
+}
+
+function readPinnedArchive(filePath, expected) {
+  if (!Number.isSafeInteger(expected?.bytes) || expected.bytes < 1 || !/^[a-f0-9]{64}$/.test(expected.sha256)) return null;
+  const stat = fs.statSync(filePath, { throwIfNoEntry: false });
+  if (!stat?.isFile() || stat.size !== expected.bytes) return null;
+  const bytes = fs.readFileSync(filePath);
+  return bytes.length === expected.bytes && createHash("sha256").update(bytes).digest("hex") === expected.sha256 ? bytes : null;
+}
+
+function hasVerifiedWttArchiveDamage(archiveDir, eventId, proof) {
+  return isRecordEventId(eventId) && Boolean(readPinnedArchive(getWttArchivePath(archiveDir, eventId), proof?.original));
+}
+
+function restoreWttArchiveFromVerifiedCopy(archiveDir, slimDir, eventId, proof) {
+  if (!isRecordEventId(eventId)) return false;
+  const originalPath = getWttArchivePath(archiveDir, eventId);
+  const original = readPinnedArchive(originalPath, proof?.original);
+  if (!original) return false;
+  const verified = readPinnedArchive(getWttArchivePath(slimDir, eventId), proof?.verified);
+  if (!verified) return false;
+
+  let before;
+  let after;
+  try {
+    before = JSON.parse(original);
+    after = JSON.parse(verified);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(before) || !Array.isArray(after) || !after.length || before.length !== after.length ||
+      before.some(normalizeWttMatch) ||
+      !after.every((row) => isPreNormalizedMatch(row) && String(row.eventId) === String(eventId))) return false;
+  const codes = new Set(before.map((row) => String(getRawWttDocumentCode(row) || "").trim()));
+  if (codes.has("") || codes.size !== after.length ||
+      !after.every((row) => codes.delete(String(row.documentCode || "").trim()))) return false;
+
+  // The approved score archive and damaged source are both pinned; preserve the latter for provenance.
+  const backup = path.join(archiveDir, ".recovery-originals", `${eventId}-${proof.original.sha256}.json`);
+  ensureDir(path.dirname(backup));
+  try {
+    fs.writeFileSync(backup, original, { flag: "wx" });
+  } catch (error) {
+    if (error.code !== "EEXIST") throw error;
+  }
+  writeWttFileAtomically(originalPath, verified);
+  return true;
+}
+
+function getWttTeamGameScoreCoverage(payload) {
+  const coverage = new Map();
+  for (const row of payload || []) {
+    const match = row?.matchType === "team" ? row : getRawWttNestedMatchCount(row) ? normalizeTeamMatch(row) : null;
+    const code = normalizeWttDocumentCode(match?.documentCode);
+    if (!code || !Array.isArray(match.singles)) continue;
+    match.singles.forEach((single, index) => {
+      if (!Array.isArray(single?.gameScores)) return;
+      const games = single.gameScores.filter((score) => /^\d+-\d+$/.test(score) && score !== "0-0").length;
+      if (games === 0) return;
+      const key = `${code}:${single.order ?? index + 1}`;
+      coverage.set(key, Math.max(games, coverage.get(key) || 0));
+    });
+  }
+  return coverage;
+}
+
+function losesWttTeamGameScores(existing, next) {
+  const previous = getWttTeamGameScoreCoverage(Array.isArray(existing) ? existing : []);
+  if (previous.size === 0) return false;
+  const incoming = getWttTeamGameScoreCoverage(next);
+  for (const [key, games] of previous) {
+    if ((incoming.get(key) || 0) < games) return true;
+  }
+  return false;
 }
 
 function writeWttArchiveIfNotSmaller(archiveDir, eventId, payload, options = {}) {
@@ -1726,6 +1804,9 @@ function writeWttArchiveIfNotSmaller(archiveDir, eventId, payload, options = {})
   const existingCount = Array.isArray(existingPayload) ? existingPayload.length : 0;
   const nextCount = nextPayload.length;
 
+  if (!nextPayload.some(normalizeWttMatch)) {
+    return { written: false, reason: "unusable_payload", existingCount, nextCount };
+  }
   if (!options.force && existingCount > 0 && nextCount < existingCount) {
     return {
       written: false,
@@ -1735,6 +1816,9 @@ function writeWttArchiveIfNotSmaller(archiveDir, eventId, payload, options = {})
     };
   }
 
+  if (losesWttTeamGameScores(existingPayload, nextPayload)) {
+    return { written: false, reason: "missing_team_score_details", existingCount, nextCount };
+  }
   writeWttArchive(archiveDir, eventId, nextPayload);
   return {
     written: true,
@@ -4884,13 +4968,14 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
       // temporarily return an incomplete snapshot for an existing event.
       const storedArchive = archived || await readArchive();
       const originalInfo = storedArchive?.[WTT_OUTPUT_ARCHIVE_INFO];
+      const usable = Array.isArray(payload) && payload.some(normalizeWttMatch);
       if (
         storedArchive &&
         (originalInfo || isWttPayloadSourceCompatible(storedArchive, eventId, options)) &&
         (
-          !Array.isArray(payload) ||
-          !shouldReuseCachedPayload(source, payload) ||
-          payload.length < (originalInfo?.count ?? storedArchive.length)
+          !usable ||
+          payload.length < (originalInfo?.count ?? storedArchive.length) ||
+          losesWttTeamGameScores(storedArchive, payload)
         )
       ) {
         return storedArchive;
@@ -4899,7 +4984,7 @@ async function fetchOfficialResultsCached(source, eventId, take, cacheDir, refre
         ? mergeWttOfficialResultPayloads(payload, storedArchive)
         : payload;
 
-      if (shouldReuseCachedPayload(source, mergedPayload)) {
+      if (usable) {
         writeLiveWttPayloadCache(livePayloadCacheKey, mergedPayload);
         const timestamp = new Date().toISOString();
         const largeExistingOriginal = options.originalWttOutput &&
@@ -6886,6 +6971,7 @@ module.exports = {
   getWttCategoryArchiveSignature,
   getWttOutputArchiveSignature,
   getWttOutputFileVersion,
+  hasVerifiedWttArchiveDamage,
   getWttPayloadFormat,
   getNameTranslationCandidates,
   getProcessedMatches,
@@ -6910,6 +6996,7 @@ module.exports = {
   readWttDateIndex,
   isWttPayloadSourceCompatible,
   renderOutput,
+  restoreWttArchiveFromVerifiedCopy,
   resolveEventId,
   shouldUseZennihonArchive,
   translateRoundJa,
