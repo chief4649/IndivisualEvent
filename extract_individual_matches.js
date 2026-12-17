@@ -1521,7 +1521,9 @@ async function readOriginalWttOutputArchive(eventId, options) {
 function getWttOutputFileVersion(filePath) {
   const stat = fs.statSync(filePath, { throwIfNoEntry: false });
   if (!stat?.isFile()) return null;
-  const exact = [filePath, stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino];
+  // Published archives are replaced atomically; staging hardlinks can change ctime without touching the file.
+  const generation = /\/\.record-worker\/(?:current|releases\/(?:stage|release)-[a-f0-9]+)\//.test(filePath);
+  const exact = [filePath, stat.size, stat.mtimeMs, generation ? null : stat.ctimeMs, stat.ino];
   // Image layers can assign new inodes/ctimes. Portable proofs only come from the immutable image.
   const portable = BUNDLED_OUTPUT_ARCHIVE_DIRS.has(path.dirname(filePath))
     ? [filePath, stat.size, Math.floor(stat.mtimeMs / 1000), null]
@@ -6883,6 +6885,7 @@ module.exports = {
   getWttEventLifecycleMeta,
   getWttCategoryArchiveSignature,
   getWttOutputArchiveSignature,
+  getWttOutputFileVersion,
   getWttPayloadFormat,
   getNameTranslationCandidates,
   getProcessedMatches,

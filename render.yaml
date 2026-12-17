@@ -6,6 +6,9 @@ services:
     autoDeploy: true
     healthCheckPath: /api/health/live
     envVars:
+      - fromGroup: ttreport-individual-archive-sync
+      - key: ARCHIVE_WORKER_WEB
+        value: "1"
       - key: HOST
         value: 0.0.0.0
       - key: PORT
@@ -41,4 +44,36 @@ services:
     disk:
       name: ttreport-individual-data
       mountPath: /var/data
-      sizeGB: 1
+      sizeGB: 2
+  - type: worker
+    name: ttreport-individual-archive-worker
+    runtime: docker
+    region: oregon
+    plan: 0.5c-512mb
+    autoDeploy: true
+    dockerCommand: node --max-old-space-size=96 -r ./runtime_legacy_ittf_patch.js archive_worker.js
+    envVars:
+      - fromGroup: ttreport-individual-archive-sync
+      - key: DATA_DIR
+        value: /var/data
+      - key: ARCHIVE_WORKER_HOST
+        fromService:
+          type: web
+          name: ttreport-individual
+          property: host
+      - key: WTT_NIGHTLY_CRAWL_ENABLED
+        value: "1"
+      - key: WTT_NIGHTLY_CRAWL_HOUR_JST
+        value: "3"
+      - key: WTT_NIGHTLY_CRAWL_MINUTE_JST
+        value: "30"
+    disk:
+      name: ttreport-individual-archive-worker-data
+      mountPath: /var/data
+      sizeGB: 2
+
+envVarGroups:
+  - name: ttreport-individual-archive-sync
+    envVars:
+      - key: ARCHIVE_WORKER_TOKEN
+        generateValue: true

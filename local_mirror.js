@@ -50,10 +50,12 @@ async function hashOpenFile(handle) {
   return { sha256, stat: after };
 }
 
-function createMirrorSource({ dataDir, bundledDir, readdirImpl = fs.promises.readdir.bind(fs.promises) } = {}) {
+function createMirrorSource({ dataDir, settingsDir = dataDir, bundledDir, readdirImpl = fs.promises.readdir.bind(fs.promises) } = {}) {
   if (!dataDir && !bundledDir) throw new TypeError("dataDir or bundledDir is required");
   const roots = [dataDir, bundledDir].filter(Boolean).map((value) => path.resolve(value));
   const metadataCache = new Map();
+  const settingsRoots = [settingsDir, bundledDir].filter(Boolean).map((value) => path.resolve(value));
+  const usesSettingsRoot = (name) => name === "translations.ja.json" || name === "rules.json" || name.startsWith("zennihon-records");
 
   async function safeFile(root, relativePath) {
     let rootReal;
@@ -79,8 +81,8 @@ function createMirrorSource({ dataDir, bundledDir, readdirImpl = fs.promises.rea
 
   async function candidatePaths() {
     const paths = new Set(TOP_LEVEL_FILES);
-    for (const root of roots) {
-      for (const dir of RECORD_DIRS) {
+    for (const dir of RECORD_DIRS) {
+      for (const root of usesSettingsRoot(dir) ? settingsRoots : roots) {
         const dirPath = path.join(root, dir);
         let dirStat;
         try { dirStat = await fs.promises.lstat(dirPath); } catch (error) {
@@ -100,7 +102,7 @@ function createMirrorSource({ dataDir, bundledDir, readdirImpl = fs.promises.rea
   }
 
   async function inspect(relativePath) {
-    for (const root of roots) {
+    for (const root of usesSettingsRoot(relativePath) ? settingsRoots : roots) {
       const file = await safeFile(root, relativePath);
       if (!file) continue;
       const { stat, real } = file;

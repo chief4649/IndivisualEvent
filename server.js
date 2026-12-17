@@ -29,6 +29,9 @@ const { isPlayerRecordDoublesMatch } = require("./player_record_display_filters"
 const { reconcileVerifiedCareerSources, getVerifiedUnplayedTeamSlots, isVerifiedUnplayedTeamSlot } = require("./player_record_verified_sources");
 const { createHeadToHeadQueryJobStore } = require("./head_to_head_query_job_store");
 const { createIsolatedMatchOutputRunner } = require("./isolated_match_output");
+const { initializeArchiveRoot, createArchiveWorkerTransport } = require("./archive_worker_transport");
+const { createArchiveWorkerQueue } = require("./archive_worker_queue");
+const { rebindArchiveWorkerProofs } = require("./archive_worker_proofs");
 const { buildMatchCoverageEntries, makeMatchCoverageEntry } = require("./match_coverage_audit");
 const { runNightlyMatchCoverage, selectCoverageEvents } = require("./nightly_match_coverage");
 const { createMirrorSource } = require("./local_mirror");
@@ -74,8 +77,13 @@ const runIsolatedMatchOutput = createIsolatedMatchOutputRunner({ entryPath: __fi
 let isolatedMatchOutputLease = null;
 let activeDerivedIndexProcesses = 0;
 const PUBLIC_DIR = path.join(__dirname, "public");
-const DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
-const localMirrorSource = createMirrorSource({ dataDir: DATA_DIR, bundledDir: __dirname });
+const BASE_DATA_DIR = process.env.DATA_DIR ? path.resolve(process.env.DATA_DIR) : __dirname;
+const ARCHIVE_WORKER_TOKEN = process.env.ARCHIVE_WORKER_TOKEN || "";
+const USE_ARCHIVE_WORKER = process.env.ARCHIVE_WORKER_WEB === "1" && ARCHIVE_WORKER_TOKEN.length >= 32;
+const DATA_DIR = USE_ARCHIVE_WORKER ? initializeArchiveRoot(BASE_DATA_DIR) : BASE_DATA_DIR;
+const archiveWorkerQueue = USE_ARCHIVE_WORKER ? createArchiveWorkerQueue(BASE_DATA_DIR) : null;
+let archiveWriteEpoch = 0;
+const localMirrorSource = createMirrorSource({ dataDir: DATA_DIR, settingsDir: BASE_DATA_DIR, bundledDir: __dirname });
 function normalizeEventStorageSource(source, eventId = "") {
   const sourceText = String(source || "").trim().toLowerCase();
   const idText = String(eventId || "").trim();
@@ -102,12 +110,12 @@ function getEventArchiveDir(dataDir, source, kind = "raw") {
   return path.join(dataDir, `${normalizedSource}-records${kind === "slim" ? "-slim" : ""}`);
 }
 
-const TRANSLATIONS_PATH = path.join(DATA_DIR, "translations.ja.json");
-const RULES_PATH = path.join(DATA_DIR, "rules.json");
+const TRANSLATIONS_PATH = path.join(BASE_DATA_DIR, "translations.ja.json");
+const RULES_PATH = path.join(BASE_DATA_DIR, "rules.json");
 const CACHE_DIR = path.join(DATA_DIR, ".cache");
 const EVENT_CATEGORY_INDEX_DIR = path.join(CACHE_DIR, "event-category-index");
 const BUNDLED_EVENT_CATEGORY_INDEX_DIR = path.join(__dirname, "event-category-index");
-const ZENNIHON_ARCHIVE_DIR = path.join(DATA_DIR, "zennihon-records");
+const ZENNIHON_ARCHIVE_DIR = path.join(BASE_DATA_DIR, "zennihon-records");
 const WTT_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records");
 const WTT_SLIM_ARCHIVE_DIR = path.join(DATA_DIR, "wtt-records-slim");
 const ITTF_ARCHIVE_DIR = getEventArchiveDir(DATA_DIR, "ittf", "raw");
@@ -119,7 +127,7 @@ const WTT_DATE_INDEX_PATH = path.join(DATA_DIR, "wtt-date-index.json");
 const WTT_SEARCH_INDEX_PATH = path.join(DATA_DIR, "wtt-search-index.json");
 const EVENT_NAMES_PATH = path.join(DATA_DIR, "event-names.json");
 const ITTF_EVENT_INDEX_PATH = path.join(DATA_DIR, "ittf-event-index.json");
-const BACKFILL_5000_STATUS_PATH = path.join(DATA_DIR, "backfill-5000-status.json");
+const BACKFILL_5000_STATUS_PATH = path.join(BASE_DATA_DIR, "backfill-5000-status.json");
 const PLAYER_RECORDS_INDEX_DIR = path.join(DATA_DIR, "player-records-index");
 const BUNDLED_PLAYER_RECORDS_INDEX_DIR = path.join(__dirname, "player-records-index");
 const PLAYER_RECORD_CANDIDATE_INDEX_VERSION = 1;
@@ -605,6 +613,12 @@ function buildHealthPayloadUncached() {
       maxQueue: HEAVY_API_MAX_QUEUE,
     },
     operations: {
+      archiveWorker: archiveWorkerQueue ? {
+        enabled: true,
+        queued: archiveWorkerQueue.state().jobs.length,
+        worker: archiveWorkerQueue.state().worker,
+        lastNightly: archiveWorkerQueue.state().lastNightly,
+      } : { enabled: false },
       paraCalendar: (() => {
         const catalog = getParaCalendar();
         return { verifiedAt: catalog.verifiedAt || null, checkedAt: catalog.checkedAt || null,
@@ -1163,7 +1177,13 @@ function syncBundledRecordToRuntime(source, eventId) {
   }
 
   ensureDir(WTT_ARCHIVE_DIR);
-  fs.copyFileSync(sourcePath, targetPath);
+  const temp = `${targetPath}.${process.pid}.tmp`;
+  try {
+    fs.copyFileSync(sourcePath, temp);
+    fs.renameSync(temp, targetPath);
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
   clearProcessedMatchesCache();
   clearPlayerRecordResultCache();
   clearHeadToHeadResultCache();
@@ -1250,17 +1270,11 @@ function createExportFilename() {
 }
 
 function getExportRelativePaths(includeZennihon) {
-  const paths = STORAGE_MANAGED_FILES
-    .map(([, filePath]) => path.relative(DATA_DIR, filePath))
-    .filter((relativePath) => relativePath && !relativePath.startsWith(".."));
-  paths.push(path.relative(DATA_DIR, WTT_ARCHIVE_DIR));
-  paths.push(path.relative(DATA_DIR, WTT_SLIM_ARCHIVE_DIR));
-  paths.push(path.relative(DATA_DIR, ITTF_ARCHIVE_DIR));
-  paths.push(path.relative(DATA_DIR, ITTF_SLIM_ARCHIVE_DIR));
-  if (includeZennihon) {
-    paths.push(path.relative(DATA_DIR, ZENNIHON_ARCHIVE_DIR));
-  }
-  return paths.filter((relativePath) => fs.existsSync(path.join(DATA_DIR, relativePath)));
+  const files = STORAGE_MANAGED_FILES.map(([, filePath]) => filePath);
+  files.push(WTT_ARCHIVE_DIR, WTT_SLIM_ARCHIVE_DIR, ITTF_ARCHIVE_DIR, ITTF_SLIM_ARCHIVE_DIR);
+  if (includeZennihon) files.push(ZENNIHON_ARCHIVE_DIR);
+  return files.filter((filePath) => fs.existsSync(filePath))
+    .flatMap((filePath) => ["-C", path.dirname(filePath), path.basename(filePath)]);
 }
 
 function getEventNamesMap() {
@@ -2811,6 +2825,10 @@ function handleAdminSyncBundledRecord(request, response) {
       searchParams.get("source") || "wtt",
       searchParams.get("event") || "",
     );
+    if (result.copied && archiveWorkerQueue && isRecordEventId(result.eventId)) {
+      archiveWriteEpoch += 1;
+      archiveWorkerQueue.addEvents([result.eventId], { changed: true });
+    }
     sendJson(response, 200, result);
   } catch (error) {
     sendJson(response, error.statusCode || 500, { error: createFriendlyErrorMessage(error) });
@@ -2831,6 +2849,7 @@ function handleAdminBackfill5000Status(request, response) {
 }
 
 function readWttCrawlStatus() {
+  if (archiveWorkerQueue?.state().lastCrawl) return archiveWorkerQueue.state().lastCrawl;
   try {
     return JSON.parse(fs.readFileSync(WTT_CRAWL_STATUS_PATH, "utf8"));
   } catch {
@@ -2899,11 +2918,12 @@ function handleAdminWttCrawlStatus(request, response) {
   if (!requireAuthorization(request, response)) {
     return true;
   }
+  const status = readWttCrawlStatus();
   sendJson(response, 200, {
     ok: true,
-    running: Boolean(wttCrawlProcess),
+    running: Boolean(wttCrawlProcess || (archiveWorkerQueue && status?.status === "running")),
     pid: wttCrawlProcess?.pid || null,
-    status: readWttCrawlStatus(),
+    status,
   });
   return true;
 }
@@ -2937,6 +2957,15 @@ function handleAdminWttCrawlStart(request, response) {
     return true;
   }
   const args = buildWttCrawlArgs(searchParams);
+  if (archiveWorkerQueue) {
+    try {
+      const job = archiveWorkerQueue.enqueue("crawl", args.slice(1));
+      sendJson(response, 202, { ok: true, status: "queued", jobId: job.id });
+    } catch (error) {
+      sendJson(response, 503, { error: error.message });
+    }
+    return true;
+  }
   const startedAt = new Date().toISOString();
   writeWttCrawlStatus({
     ok: true,
@@ -3077,7 +3106,7 @@ async function checkAndStartNightlyWttCrawl() {
 }
 
 function scheduleNightlyWttCrawl() {
-  if (!WTT_NIGHTLY_CRAWL_ENABLED) {
+  if (!WTT_NIGHTLY_CRAWL_ENABLED || archiveWorkerQueue) {
     return;
   }
   if (!ADMIN_TOKEN) {
@@ -3159,7 +3188,7 @@ function handleAdminExportData(request, response) {
     "cache-control": "no-store",
   });
 
-  const tarProcess = spawn("tar", ["-czf", "-", "-C", DATA_DIR, ...relativePaths], {
+  const tarProcess = spawn("tar", ["-czf", "-", ...relativePaths], {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
@@ -3185,6 +3214,15 @@ function handleAdminExportData(request, response) {
 
 function handleAdminBuildHeadToHeadIndex(request, response) {
   if (!requireAuthorization(request, response)) {
+    return true;
+  }
+  if (archiveWorkerQueue) {
+    try {
+      const job = archiveWorkerQueue.enqueue("h2h");
+      sendJson(response, 202, { ok: true, status: "queued", jobId: job.id });
+    } catch (error) {
+      sendJson(response, 503, { error: error.message });
+    }
     return true;
   }
 
@@ -3934,6 +3972,7 @@ async function tryIsolatedMatchOutput(requestUrl, response, options) {
     response.removeListener("close", onClose);
     try {
       if (previousRevision !== undefined && previousRevision !== getWttOriginalDataRevision(options.event, options)) {
+        archiveWriteEpoch += 1;
         clearProcessedMatchesCache();
         clearPlayerRecordArchiveParseCache();
         clearPlayerRecordResultCache();
@@ -4581,7 +4620,7 @@ const HEAD_TO_HEAD_QUERY_JOB_MAX = Number(
 const headToHeadQueryJobs = new Map();
 let lastHeadToHeadJobDiskPruneAt = 0;
 const headToHeadQueryJobStore = createHeadToHeadQueryJobStore({
-  directory: path.join(CACHE_DIR, "head-to-head-query-jobs"),
+  directory: path.join(BASE_DATA_DIR, ".cache", "head-to-head-query-jobs"),
   ttlMs: HEAD_TO_HEAD_QUERY_JOB_TTL_MS,
   maxJobs: HEAD_TO_HEAD_QUERY_JOB_MAX,
 });
@@ -5015,7 +5054,7 @@ function getHeadToHeadQueryWorker() {
     cwd: __dirname,
     env: {
       ...process.env,
-      DATA_DIR,
+      DATA_DIR: BASE_DATA_DIR,
     },
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -5138,9 +5177,10 @@ function getRuntimeWttRecordFile(eventId) {
   return getWttRecordFileSnapshot().find((file) => String(file.eventId) === normalizedEventId) || null;
 }
 
-async function buildDerivedIndexesForFinishedWttEvent(eventId) {
+async function buildDerivedIndexesForFinishedWttEvent(eventId, { requireHeadToHead = false } = {}) {
   const file = getRuntimeWttRecordFile(eventId);
   if (!file) {
+    if (requireHeadToHead) throw new Error(`No archived record found for ${eventId}`);
     return;
   }
 
@@ -5179,6 +5219,7 @@ async function buildDerivedIndexesForFinishedWttEvent(eventId) {
   try {
     await enqueueAutoHeadToHeadIndexUpdate(eventId);
   } catch (error) {
+    if (requireHeadToHead) throw error;
     // Player records are already current at this point. A missing or stale H2H
     // base index must not make the entire derived-data update look unsuccessful.
     console.error(`[auto-derived-index:h2h] ${eventId} failed:`, error?.message || error);
@@ -5191,6 +5232,10 @@ function scheduleDerivedIndexesForFinishedWttEvent(options) {
   if (AUTO_DERIVED_INDEX_DISABLED || options.source !== "wtt") return;
   const eventId = String(options.event || "").trim();
   if (!isRecordEventId(eventId) || autoDerivedIndexBuilds.has(eventId) || !isArchivedWttEvent(eventId)) return;
+  if (archiveWorkerQueue) {
+    archiveWorkerQueue.addEvents([eventId], { changed: true });
+    return;
+  }
   autoDerivedIndexBuilds.add(eventId);
   setImmediate(() => {
     const run = autoDerivedIndexBuildPromise.then(() => buildDerivedIndexesForFinishedWttEvent(eventId));
@@ -5277,6 +5322,7 @@ function enqueueAutoHeadToHeadIndexUpdate(eventId) {
 
 function scheduleHeadToHeadIndexReconciliation({ backfillRounds = true } = {}) {
   if (
+    archiveWorkerQueue ||
     AUTO_DERIVED_INDEX_DISABLED ||
     !HEAD_TO_HEAD_STARTUP_RECONCILE_ENABLED ||
     !fs.existsSync(HEAD_TO_HEAD_INDEX_MANIFEST_PATH)
@@ -5346,7 +5392,7 @@ function scheduleHeadToHeadIndexReconciliation({ backfillRounds = true } = {}) {
 }
 
 function schedulePlayerRecordCandidateIntegrityAudit(delayMs = PLAYER_RECORD_CANDIDATE_AUDIT_START_DELAY_MS) {
-  if (!PLAYER_RECORD_CANDIDATE_AUDIT_ENABLED || AUTO_DERIVED_INDEX_DISABLED) {
+  if (!PLAYER_RECORD_CANDIDATE_AUDIT_ENABLED || AUTO_DERIVED_INDEX_DISABLED || archiveWorkerQueue) {
     return;
   }
   const timer = setTimeout(() => {
@@ -5384,7 +5430,7 @@ function schedulePlayerRecordCandidateIntegrityAudit(delayMs = PLAYER_RECORD_CAN
 }
 
 function schedulePlayerRecordEventIndexAudit(delayMs = PLAYER_RECORD_EVENT_INDEX_AUDIT_START_DELAY_MS) {
-  if (!PLAYER_RECORD_EVENT_INDEX_AUDIT_ENABLED || AUTO_DERIVED_INDEX_DISABLED) {
+  if (!PLAYER_RECORD_EVENT_INDEX_AUDIT_ENABLED || AUTO_DERIVED_INDEX_DISABLED || archiveWorkerQueue) {
     return;
   }
   const timer = setTimeout(() => {
@@ -7194,6 +7240,11 @@ const playerRecordEventIndexBuilds = new Set();
 const PLAYER_RECORD_SEARCH_INDEX_BUILD_BATCH_SIZE = 5;
 
 function schedulePlayerRecordEventIndexBuilds(files) {
+  if (archiveWorkerQueue) {
+    return archiveWorkerQueue.addEvents((files || [])
+      .slice(0, PLAYER_RECORD_SEARCH_INDEX_BUILD_BATCH_SIZE)
+      .map((file) => String(file?.eventId || "")));
+  }
   if (playerRecordEventIndexBuilds.size >= PLAYER_RECORD_SEARCH_INDEX_BUILD_BATCH_SIZE) {
     return 0;
   }
@@ -11002,11 +11053,69 @@ function startServer() {
         console.log("[h2h-query-worker] startup warmup scheduled");
       });
     }
-    scheduleHeadToHeadIndexReconciliation();
-    schedulePlayerRecordCandidateIntegrityAudit();
-    schedulePlayerRecordEventIndexAudit();
-    scheduleNightlyWttCrawl();
+    if (archiveWorkerQueue) {
+      startArchiveWorkerReceiver();
+    } else {
+      scheduleHeadToHeadIndexReconciliation();
+      schedulePlayerRecordCandidateIntegrityAudit();
+      schedulePlayerRecordEventIndexAudit();
+      scheduleNightlyWttCrawl();
+    }
   });
+}
+
+function startArchiveWorkerReceiver() {
+  const port = Number(process.env.ARCHIVE_WORKER_PORT || 3101);
+  const receiver = http.createServer(createArchiveWorkerTransport({
+    dataDir: BASE_DATA_DIR,
+    root: DATA_DIR,
+    token: ARCHIVE_WORKER_TOKEN,
+    commit: process.env.RENDER_GIT_COMMIT || "",
+    getState: () => ({
+      ...archiveWorkerQueue.state(),
+      lastNightly: archiveWorkerQueue.state().lastNightly || readJsonFileSafe(WTT_CRAWL_STATUS_PATH),
+    }),
+    report: (body) => {
+      const reply = archiveWorkerQueue.report(body);
+      healthPayloadCache = null;
+      return reply;
+    },
+    isBusy: () => Boolean(heavyApiActiveCount || isolatedMatchOutputLease ||
+      headToHeadQueryWorker?.pending.size || backfill5000Promise || translationsSyncPromise ||
+      getEttuHistoryImportPid(BASE_DATA_DIR)),
+    getEpoch: () => archiveWriteEpoch,
+    prepare: (stageDir, files) => rebindArchiveWorkerProofs({
+      stageDir, files, liveDir: DATA_DIR, bundledDir: __dirname,
+    }),
+    onPublish: () => {
+      clearProcessedMatchesCache();
+      clearPlayerRecordArchiveParseCache();
+      clearPlayerRecordResultCache();
+      clearHeadToHeadResultCache();
+      playerSearchArchiveResultCache.clear();
+      storedArchivedEventIdsCache.builtAt = 0;
+      eventNameCache.clear();
+      healthPayloadCache = null;
+      if (headToHeadQueryWorker && !headToHeadQueryWorker.pending.size) {
+        resetHeadToHeadQueryWorker(headToHeadQueryWorker, new Error("Archive snapshot updated"));
+      }
+    },
+  }));
+  receiver.on("error", (error) => {
+    console.error("[archive-worker] private receiver failed:", error?.message || error);
+  });
+  receiver.listen(port, HOST, () => console.log("[archive-worker] private receiver listening"));
+
+  const enqueueAudit = () => {
+    try {
+      archiveWorkerQueue.enqueue("audit");
+    } catch (error) {
+      console.warn("[archive-worker] audit enqueue failed:", error?.message || error);
+    }
+  };
+  const previous = readJsonFileSafe(PLAYER_RECORD_EVENT_INDEX_AUDIT_STATUS_PATH);
+  if (Date.now() - Date.parse(previous?.checkedAt || "1970-01-01") >= 24 * 60 * 60_000) enqueueAudit();
+  setInterval(enqueueAudit, 24 * 60 * 60_000).unref();
 }
 
 async function runHeadToHeadIndexBuildCli() {
@@ -11561,7 +11670,44 @@ async function runWttOutputIndexBuildCli() {
   }
 }
 
-if (process.argv.includes("--isolated-match-output")) {
+async function runArchiveWorkerEventsCli() {
+  const { eventIds } = parsePlayerRecordEventIndexArgs(process.argv.slice(2));
+  ensureRuntimeFiles();
+  for (const eventId of eventIds || []) {
+    if (isRecordEventId(eventId)) await buildDerivedIndexesForFinishedWttEvent(eventId, { requireHeadToHead: true });
+  }
+}
+
+async function runArchiveWorkerAuditCli() {
+  ensureRuntimeFiles();
+  await runPlayerRecordEventIndexAuditCli();
+  await spawnDerivedIndexProcess(["build_player_records_index.js", "--audit-candidates", "--repair"],
+    "player-record-candidate-audit");
+  const manifest = readJsonFileSafe(HEAD_TO_HEAD_INDEX_MANIFEST_PATH);
+  if (!manifest) return;
+  const snapshot = getWttRecordFileSnapshot();
+  const effective = getHeadToHeadEffectiveEventIndex(manifest);
+  if (getHeadToHeadRoundBackfillFiles(snapshot, effective.eventIds).length) {
+    await spawnDerivedIndexProcess([
+      "--max-old-space-size=96", "--max-semi-space-size=4", "-r", "./runtime_legacy_ittf_patch.js",
+      "server.js", "--backfill-head-to-head-round-index",
+    ], "backfill-head-to-head-round-index");
+  }
+  await enqueueAutoHeadToHeadIndexUpdate(snapshot.filter((file) =>
+    !effective.eventIds.has(String(file.eventId)) || !isHeadToHeadPairIndexEventCurrent(
+      file, effective.eventSignatures[String(file.eventId)], effective.generatedAt,
+    )).map((file) => String(file.eventId)));
+}
+
+if (process.argv.includes("--archive-worker-events") || process.argv.includes("--archive-worker-audit")) {
+  const task = process.argv.includes("--archive-worker-events")
+    ? runArchiveWorkerEventsCli
+    : runArchiveWorkerAuditCli;
+  task().catch((error) => {
+    console.error("[archive-worker-index]", error?.message || error);
+    process.exitCode = 1;
+  });
+} else if (process.argv.includes("--isolated-match-output")) {
   runIsolatedMatchOutputCli().catch((error) => {
     console.error("[match-output-worker]", error?.message || error);
     process.exitCode = 1;

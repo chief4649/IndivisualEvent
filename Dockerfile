@@ -18,6 +18,7 @@ COPY record_archive_identity.js ./
 COPY record_knockout_outcome.js ./
 COPY wtt_verified_result_supplements.js ./
 COPY archive_maintenance.js ./
+COPY archive_worker.js archive_worker_transport.js archive_worker_queue.js archive_worker_proofs.js ./
 COPY import_ettu_history.js ./
 COPY update_wtt_event_indexes.js ./
 COPY export_zennihon_archives.js ./
