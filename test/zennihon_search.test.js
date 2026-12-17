@@ -127,6 +127,48 @@ test("does not join isolated careers or reuse an ambiguous school's identity acr
   assert.ok(isolated.every((p) => p.entryLabel === "同名要確認"));
 });
 
+test("links Okamoto Tsubasa to Shimada Tsubasa only through the explicit All Japan identity anchor", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const okamoto = player("501", "岡本 翼", "木下アカデミー");
+  const shimada = player("702", "島田 翼", "野田学園高");
+  const opponent = player("900", "対戦 選手", "乙クラブ");
+  await write("2022", [match("2022", 401, [okamoto, opponent])]);
+  await write("2024", [match("2024", 401, [okamoto, opponent])]);
+  await write("2025", [match("2025", 401, [shimada, opponent])]);
+  await buildZennihonSearchIndex(options);
+
+  const byOkamoto = query("search", { q: "岡本 翼" }).payload.results;
+  const byShimada = query("search", { q: "島田 翼" }).payload.results;
+  const partial = query("search", { q: "翼" }).payload.results;
+  assert.equal(byOkamoto.length, 1);
+  assert.deepEqual(byShimada.map(({ playerId }) => playerId), [byOkamoto[0].playerId]);
+  assert.deepEqual(partial.map(({ playerId }) => playerId), [byOkamoto[0].playerId]);
+  assert.equal(byOkamoto[0].name, "島田 翼");
+  assert.deepEqual(byOkamoto[0].years, ["2025", "2024", "2022"]);
+  assert.deepEqual(byOkamoto[0].affiliations, [
+    { event: "2025", orgs: ["野田学園高"] },
+    { event: "2024", orgs: ["木下アカデミー"] },
+    { event: "2022", orgs: ["木下アカデミー"] },
+  ]);
+  const opponentId = query("search", { q: opponent.name }).payload.results[0].playerId;
+  const h2h = query("head-to-head", { playerAId: byOkamoto[0].playerId, playerBId: opponentId }).payload;
+  assert.equal(h2h.summary.totalMatches, 3);
+  assert.deepEqual(h2h.events.map(({ event }) => event), ["2025", "2024", "2022"]);
+  const records = query("records", { playerId: byShimada[0].playerId }).payload;
+  const lines = records.events.map((event) => event.matchGroups[0].matches[0].line);
+  assert.match(lines[0], /^島田翼（野田学園高）/u);
+  assert.ok(lines.slice(1).every((line) => line.startsWith("岡本翼（木下アカデミー）")));
+  assert.deepEqual(h2h.events.map((event) => event.matchGroups[0].matches[0].line), lines);
+
+  const unrelated = player(shimada.id, shimada.name, "別高校");
+  await write("2025", [match("2025", 401, [unrelated, opponent])]);
+  await buildZennihonSearchIndex(options);
+  const oldId = query("search", { q: okamoto.name }).payload.results[0].playerId;
+  const unrelatedId = query("search", { q: shimada.name }).payload.results[0].playerId;
+  assert.equal(oldId, byOkamoto[0].playerId);
+  assert.notEqual(unrelatedId, oldId);
+});
+
 test("links Tasaki's confirmed school and university entries for both career and H2H", async (t) => {
   const { options, write, query } = await fixture(t);
   const name = "田崎 彩織";
@@ -157,6 +199,40 @@ test("links Tasaki's confirmed school and university entries for both career and
   await write("2015", [entry("2015", 401, [opponent, player("12", name, "別大学")])]);
   await buildZennihonSearchIndex(options);
   assert.equal(query("search", { q: name }).payload.results.length, 2);
+});
+
+test("links confirmed Omoda entries across the gap to her later All Japan results", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const name = "面田 采巳";
+  const opponent = player("80", "対戦 選手", "乙クラブ");
+  const timeline = [
+    ["2016", "卓栄Kid's"],
+    ["2019", "ミキハウスJSC"],
+    ["2020", "四天王寺高"],
+    ["2022", "四天王寺高"],
+    ["2023", "愛知工業大"],
+  ];
+  for (const [year, org] of timeline) {
+    await write(year, [match(year, 401, [player("7", name, org), opponent], {
+      documentCode: "WS+WS401", gender: "women", categoryName: "Women Singles",
+    })]);
+  }
+  await buildZennihonSearchIndex(options);
+
+  const { results } = query("search", { q: name }).payload;
+  assert.equal(results.length, 1);
+  const [{ playerId, affiliations }] = results;
+  const expected = timeline.toReversed();
+  assert.deepEqual(affiliations, expected.map(([event, org]) => ({ event, orgs: [org] })));
+  const playerBId = query("search", { q: opponent.name }).payload.results[0].playerId;
+  const records = query("records", { playerId }).payload;
+  const h2h = query("head-to-head", { playerAId: playerId, playerBId }).payload;
+  assert.equal(records.meta.returnedMatches, timeline.length);
+  assert.equal(h2h.summary.totalMatches, timeline.length);
+  assert.deepEqual(h2h.events.map(({ event }) => event), expected.map(([year]) => year));
+  for (const [i, [, org]] of expected.entries()) {
+    assert.ok(records.events[i].matchGroups[0].matches[0].line.startsWith(`面田采巳（${org}）`));
+  }
 });
 
 test("publishes additional live results atomically without replacing historical archives", async (t) => {

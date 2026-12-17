@@ -7,14 +7,19 @@ const { normalizeZennihonEventId } = require("./zennihon_live_results");
 const { halfwidthAffiliation } = require("./affiliation_display");
 
 const ZENNIHON_INDEX_FILE = "player-records-index/zennihon-singles.sqlite";
-const VERSION = 4;
+const VERSION = 5;
 const MAX_CAREER_GAP_YEARS = 2;
+// Match the confirmed name change to specific career records, not everyone with either name.
+const REVIEWED_NAME_CHANGES = [
+  [["men", "岡本翼", 2024, "木下アカデミー"], ["men", "島田翼", 2025, "野田学園高"]],
+];
 const CATEGORIES = new Map([
   ["MS", "男子シングルス"], ["WS", "女子シングルス"],
   ["JB", "ジュニア男子"], ["JG", "ジュニア女子"],
 ]);
 const hash = (value) => createHash("sha256").update(value).digest("hex");
 const identityText = (value) => String(value || "").normalize("NFC").replace(/\s+/gu, "");
+const nameIdentity = (gender, name) => JSON.stringify([gender, identityText(name)]);
 const searchText = (value) => identityText(String(value || "").normalize("NFKC")).toLowerCase();
 const editionId = (filename) => {
   const event = filename.match(/^(.+)\.json$/)?.[1] || "";
@@ -66,7 +71,7 @@ function playerEntry(competitor, match, event, side) {
   const entrant = String(competitor.id || "");
   return {
     org, name, entrant,
-    nameKey: JSON.stringify([match.gender, identityText(name)]),
+    nameKey: nameIdentity(match.gender, name),
     orgKey: identityText(org),
     drawKey: JSON.stringify([event, match.categoryName, entrant || `${match.documentCode}:${side}`]),
   };
@@ -83,9 +88,13 @@ function careerGroup(player, conflictedNames) {
 function buildCareerPeriods(rows, conflictedNames) {
   // Exact, reviewed exceptions for known career moves: name key -> year/org pairs.
   const CAREER_LINK_ALLOW_LIST = new Map([
-    [JSON.stringify(["women", identityText("田崎彩織")]), [
+    [nameIdentity("women", "田崎彩織"), [
       [2012, identityText("正智深谷高")],
       [2015, identityText("筑波大")],
+    ]],
+    [nameIdentity("women", "面田采巳"), [
+      [2016, identityText("卓栄Kid's")],
+      [2019, identityText("ミキハウスJSC")],
     ]],
   ]);
   const names = new Map();
@@ -135,6 +144,28 @@ function buildCareerPeriods(rows, conflictedNames) {
     careers.set(group, new Map(ordered.map((year) => [year, root(year)])));
   }
   return careers;
+}
+
+function reviewedIdentityLinks(rows, conflictedNames) {
+  const anchorKey = (nameKey, year, orgKey) => JSON.stringify([nameKey, year, orgKey]);
+  const pairs = REVIEWED_NAME_CHANGES.map((pair) => pair.map(([gender, name, year, org]) =>
+    anchorKey(nameIdentity(gender, name), year, identityText(org))));
+  const anchors = new Map(pairs.flat().map((key) => [key, null]));
+  for (const { event, players, ids } of rows) {
+    const year = Number(event.slice(0, 4));
+    players.forEach((player, side) => {
+      if (!player?.orgKey || conflictedNames.has(player.nameKey)) return;
+      const key = anchorKey(player.nameKey, year, player.orgKey);
+      if (anchors.has(key)) anchors.set(key, ids[side]);
+    });
+  }
+  const links = new Map();
+  for (const [earlier, later] of pairs) {
+    const from = anchors.get(earlier);
+    const to = anchors.get(later);
+    if (from && to && from !== to) links.set(to, from);
+  }
+  return links;
 }
 
 async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDir, output, translationsPath, rulesPath }) {
@@ -200,8 +231,6 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
   if (!rows.length) throw new Error("No All Japan singles to index");
 
   const careers = buildCareerPeriods(rows, conflictedNames);
-  const people = new Map();
-  const identitiesPerName = new Map();
   for (const row of rows) {
     row.ids = row.players.map((player) => {
       if (!player) return null;
@@ -212,15 +241,28 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
       const group = careerGroup(player, conflictedNames);
       const key = separate ? ["draw", affiliation, player.drawKey]
         : ["person", group, careers.get(group).get(year)];
-      const id = hash(JSON.stringify(key)).slice(0, 32);
+      return hash(JSON.stringify(key)).slice(0, 32);
+    });
+  }
+  const linkedIdentities = reviewedIdentityLinks(rows, conflictedNames);
+  const people = new Map();
+  const identitiesPerName = new Map();
+  for (const row of rows) {
+    row.ids = row.ids.map((originalId, side) => {
+      if (!originalId) return null;
+      const player = row.players[side];
+      const id = linkedIdentities.get(originalId) || originalId;
       if (!people.has(id)) {
+        const separate = !player.orgKey || conflictedAffiliations.has(playerAffiliationKey(player));
         people.set(id, {
-          name: player.name, nameKey: player.nameKey, org: player.org, affiliations: new Map(),
+          name: player.name, nameKey: player.nameKey, org: player.org, affiliations: new Map(), aliases: new Set(),
           entryLabel: separate ? `${row.category} ${player.entrant ? `選手番号${player.entrant}` : row.code}` : "",
         });
-        identitiesPerName.set(player.nameKey, (identitiesPerName.get(player.nameKey) || 0) + 1);
       }
-      const affiliations = people.get(id).affiliations;
+      if (!identitiesPerName.has(player.nameKey)) identitiesPerName.set(player.nameKey, new Set());
+      identitiesPerName.get(player.nameKey).add(id);
+      const { nameKey, affiliations, aliases } = people.get(id);
+      if (player.nameKey !== nameKey) aliases.add(searchText(player.name));
       if (!affiliations.has(row.event)) affiliations.set(row.event, new Set());
       if (player.org) affiliations.get(row.event).add(player.org);
       return id;
@@ -235,17 +277,20 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
       db.exec(`PRAGMA user_version = ${VERSION};
         CREATE TABLE coverage (json TEXT NOT NULL);
         CREATE TABLE players (id TEXT PRIMARY KEY, name TEXT, search_name TEXT, org TEXT, affiliations TEXT, latest TEXT, entry_label TEXT);
+        CREATE TABLE aliases (player_id TEXT, search_name TEXT, PRIMARY KEY(player_id, search_name)) WITHOUT ROWID;
         CREATE TABLE matches (id INTEGER PRIMARY KEY, event TEXT, code TEXT, category TEXT, round TEXT, line TEXT, winner TEXT, pair_a TEXT, pair_b TEXT);
         CREATE INDEX match_pair ON matches(pair_a, pair_b, id);
         CREATE TABLE entries (player_id TEXT, match_id INTEGER, PRIMARY KEY(player_id, match_id)) WITHOUT ROWID;
         BEGIN`);
       const insertPlayer = db.prepare("INSERT INTO players VALUES (?, ?, ?, ?, ?, ?, ?)");
+      const insertAlias = db.prepare("INSERT INTO aliases VALUES (?, ?)");
       const insertMatch = db.prepare("INSERT INTO matches VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
       const insertEntry = db.prepare("INSERT INTO entries VALUES (?, ?)");
-      for (const [id, { name, nameKey, org, affiliations, entryLabel }] of people) {
+      for (const [id, { name, nameKey, org, affiliations, entryLabel, aliases }] of people) {
         const timeline = [...affiliations].map(([event, orgs]) => ({ event, orgs: [...orgs] }));
-        const label = entryLabel || (identitiesPerName.get(nameKey) > 1 ? "同名要確認" : "");
+        const label = entryLabel || (identitiesPerName.get(nameKey).size > 1 ? "同名要確認" : "");
         insertPlayer.run(id, name, searchText(name), org, JSON.stringify(timeline), timeline[0].event, label);
+        for (const alias of aliases) insertAlias.run(id, alias);
       }
       rows.forEach(({ event, code, category, round, line, winner, ids }, index) => {
         const pair = ids.every(Boolean) && ids[0] !== ids[1] ? [...ids].sort() : [null, null];
@@ -319,8 +364,21 @@ function createZennihonSearch(...paths) {
         if (!coverage.years?.length || !(coverage.matchCount > 0)) throw new Error("Empty All Japan search index");
         const next = {
           db, stamp, coverage,
+          aliasNames: db.prepare("SELECT DISTINCT search_name FROM aliases").all().map((row) => row.search_name),
           candidates: db.prepare(`SELECT id, name, org, affiliations, entry_label FROM players WHERE instr(search_name, ?) > 0
             ORDER BY instr(search_name, ?), length(search_name), latest DESC, name, org, id LIMIT ?`),
+          aliasCandidates: db.prepare(`WITH names AS (
+            SELECT id, search_name FROM players WHERE instr(search_name, $q) > 0
+            UNION ALL
+            SELECT player_id, search_name FROM aliases WHERE instr(search_name, $q) > 0
+          ), hits AS (
+            SELECT id, instr(search_name, $q) AS position, length(search_name) AS size FROM names
+          ), ranked AS (
+            SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY position, size) AS rank FROM hits
+          )
+          SELECT p.id, p.name, p.org, p.affiliations, p.entry_label
+          FROM ranked r JOIN players p ON p.id = r.id WHERE r.rank = 1
+          ORDER BY r.position, r.size, p.latest DESC, p.name, p.org, p.id LIMIT $max`),
           player: db.prepare("SELECT id, name, org, affiliations, entry_label FROM players WHERE id = ?"),
           records: db.prepare("SELECT m.* FROM entries e JOIN matches m ON m.id = e.match_id WHERE e.player_id = ? ORDER BY e.match_id"),
           headToHead: db.prepare("SELECT * FROM matches WHERE pair_a = ? AND pair_b = ? AND winner IS NOT NULL ORDER BY id"),
@@ -342,7 +400,11 @@ function createZennihonSearch(...paths) {
     const { revision, ...coverage } = index.coverage;
     if (kind === "search") {
       const q = searchText(params.get("q"));
-      const results = q && q.length <= 100 ? index.candidates.all(q, q, limit("limit", 20, 100)).map(publicPlayer) : [];
+      const max = limit("limit", 20, 100);
+      const rows = !q || q.length > 100 ? []
+        : index.aliasNames.some((alias) => alias.includes(q)) ? index.aliasCandidates.all({ q, max })
+        : index.candidates.all(q, q, max);
+      const results = rows.map(publicPlayer);
       return { status: 200, payload: { source: "zennihon", results, coverage } };
     }
     const getPlayer = (param) => {
