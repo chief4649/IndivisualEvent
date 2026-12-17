@@ -27,6 +27,7 @@ test("authorized job shapes map to the expected local commands", () => {
   ]);
   assert.deepEqual(worker.commandFor({ kind: "h2h" }), ["server.js", ["--build-head-to-head-index"]]);
   assert.deepEqual(worker.commandFor({ kind: "audit" }), ["server.js", ["--archive-worker-audit"]]);
+  assert.deepEqual(worker.commandFor({ kind: "names" }), ["server.js", ["--archive-worker-names"]]);
   assert.equal(worker.validateJob({ id: "e3", kind: "events", eventIds: ["TTE3410"] }), true);
   assert.deepEqual(worker.commandFor({ kind: "crawl", args: ["--event", "TTE3410,321", "--take", "120", "--keep-raw"] }), [
     "crawl_wtt_archives.js", ["--event", "TTE3410,321", "--take", "120", "--keep-raw"],

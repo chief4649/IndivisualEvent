@@ -4249,7 +4249,7 @@ function readAnyPlayerSearchArchiveNameIndexFromDisk(signature) {
   }
 }
 
-function writePlayerSearchArchiveNameIndexToDisk(indexState) {
+function writePlayerSearchArchiveNameIndexToDisk(indexState, { strict = false } = {}) {
   const names = Array.isArray(indexState?.names) ? indexState.names : [];
   const generatedAt = indexState?.generatedAt || new Date().toISOString();
   const manifest = {
@@ -4263,6 +4263,7 @@ function writePlayerSearchArchiveNameIndexToDisk(indexState) {
     writeJsonFileAtomic(PLAYER_SEARCH_ARCHIVE_NAME_INDEX_PATH, names);
     writeJsonFileAtomic(PLAYER_SEARCH_ARCHIVE_NAME_INDEX_MANIFEST_PATH, manifest);
   } catch (error) {
+    if (strict) throw error;
     console.warn("[player-search-archive-index] write failed:", error?.message || error);
   }
 }
@@ -4386,12 +4387,13 @@ function runGrepPlayerSearchFieldLines(files) {
   })();
 }
 
-async function buildPlayerSearchArchiveNameIndex(snapshot, signature) {
+async function buildPlayerSearchArchiveNameIndex(snapshot, signature, { strict = false } = {}) {
   const lines = await runGrepPlayerSearchFieldLines(snapshot);
   const names = new Set();
   lines.forEach((line) => {
     extractPlayerSearchNamesFromArchiveText(line).forEach((name) => names.add(name));
   });
+  if (strict && names.size === 0) throw new Error("No player names were found in the archived records");
   const indexState = {
     signature,
     builtAt: Date.now(),
@@ -4399,7 +4401,25 @@ async function buildPlayerSearchArchiveNameIndex(snapshot, signature) {
     names: [...names].sort((left, right) => left.localeCompare(right, "en", { sensitivity: "base" })),
   };
   setPlayerSearchArchiveIndexState(indexState);
-  writePlayerSearchArchiveNameIndexToDisk(indexState);
+  writePlayerSearchArchiveNameIndexToDisk(indexState, { strict });
+}
+
+function enqueueArchivePlayerNames() {
+  try {
+    archiveWorkerQueue.enqueue("names");
+  } catch (error) {
+    console.warn("[archive-worker] player-name index enqueue failed:", error?.message || error);
+  }
+}
+
+function schedulePlayerSearchArchiveNameBuild(snapshot, signature) {
+  if (archiveWorkerQueue) {
+    enqueueArchivePlayerNames();
+  } else if (!playerSearchArchiveIndexState.building) {
+    playerSearchArchiveIndexState.building = buildPlayerSearchArchiveNameIndex(snapshot, signature).catch(() => {
+      playerSearchArchiveIndexState.building = null;
+    });
+  }
 }
 
 function getPlayerSearchArchiveIndexNames(snapshot, signature) {
@@ -4416,19 +4436,11 @@ function getPlayerSearchArchiveIndexNames(snapshot, signature) {
   const staleDiskIndex = readAnyPlayerSearchArchiveNameIndexFromDisk(signature);
   if (staleDiskIndex) {
     setPlayerSearchArchiveIndexState(staleDiskIndex);
-    if (!playerSearchArchiveIndexState.building) {
-      playerSearchArchiveIndexState.building = buildPlayerSearchArchiveNameIndex(snapshot, signature).catch(() => {
-        playerSearchArchiveIndexState.building = null;
-      });
-    }
+    schedulePlayerSearchArchiveNameBuild(snapshot, signature);
     return playerSearchArchiveIndexState.names;
   }
 
-  if (!playerSearchArchiveIndexState.building) {
-    playerSearchArchiveIndexState.building = buildPlayerSearchArchiveNameIndex(snapshot, signature).catch(() => {
-      playerSearchArchiveIndexState.building = null;
-    });
-  }
+  schedulePlayerSearchArchiveNameBuild(snapshot, signature);
   return null;
 }
 
@@ -11087,17 +11099,22 @@ function startArchiveWorkerReceiver() {
     prepare: (stageDir, files) => rebindArchiveWorkerProofs({
       stageDir, files, liveDir: DATA_DIR, bundledDir: __dirname,
     }),
-    onPublish: () => {
+    onPublish: (_release, changed) => {
+      playerSearchArchiveResultCache.clear();
+      playerSearchArchiveIndexState.signature = "";
+      healthPayloadCache = null;
+      if (changed.length && changed.every((name) => /^player-records-index\/player-search-names(?:-manifest)?\.json$/.test(name))) return;
       clearProcessedMatchesCache();
       clearPlayerRecordArchiveParseCache();
       clearPlayerRecordResultCache();
       clearHeadToHeadResultCache();
-      playerSearchArchiveResultCache.clear();
       storedArchivedEventIdsCache.builtAt = 0;
       eventNameCache.clear();
-      healthPayloadCache = null;
       if (headToHeadQueryWorker && !headToHeadQueryWorker.pending.size) {
         resetHeadToHeadQueryWorker(headToHeadQueryWorker, new Error("Archive snapshot updated"));
+      }
+      if (changed.some((name) => /^(?:wtt|ittf)-records(?:-slim)?\//.test(name))) {
+        enqueueArchivePlayerNames();
       }
     },
   }));
@@ -11678,6 +11695,12 @@ async function runArchiveWorkerEventsCli() {
   }
 }
 
+async function runArchiveWorkerNamesCli() {
+  ensureRuntimeFiles();
+  const snapshot = getWttRecordFileSnapshot();
+  await buildPlayerSearchArchiveNameIndex(snapshot, getPlayerRecordCacheSignature(snapshot), { strict: true });
+}
+
 async function runArchiveWorkerAuditCli() {
   ensureRuntimeFiles();
   await runPlayerRecordEventIndexAuditCli();
@@ -11699,11 +11722,14 @@ async function runArchiveWorkerAuditCli() {
     )).map((file) => String(file.eventId)));
 }
 
-if (process.argv.includes("--archive-worker-events") || process.argv.includes("--archive-worker-audit")) {
-  const task = process.argv.includes("--archive-worker-events")
-    ? runArchiveWorkerEventsCli
-    : runArchiveWorkerAuditCli;
-  task().catch((error) => {
+const archiveWorkerCli = new Map([
+  ["--archive-worker-events", runArchiveWorkerEventsCli],
+  ["--archive-worker-names", runArchiveWorkerNamesCli],
+  ["--archive-worker-audit", runArchiveWorkerAuditCli],
+]);
+const archiveWorkerTask = process.argv.find((arg) => archiveWorkerCli.has(arg));
+if (archiveWorkerTask) {
+  archiveWorkerCli.get(archiveWorkerTask)().catch((error) => {
     console.error("[archive-worker-index]", error?.message || error);
     process.exitCode = 1;
   });

@@ -17,7 +17,7 @@ const COMMIT = process.env.RENDER_GIT_COMMIT || "";
 const STATE_FILE = path.join(BASE, ".archive-worker-state.json");
 const POLL_MS = 12_000;
 const RETRY_MS = 5 * 60_000;
-const VALID_KINDS = new Set(["events", "crawl", "h2h", "audit"]);
+const VALID_KINDS = new Set(["events", "crawl", "h2h", "audit", "names"]);
 const NEVER_UPLOAD = /(^|\/)(?:\.env[^/]*|secrets?[^/]*|.*\.pem)$/i;
 const CONFIG_FILES = new Set(["rules.json", "translations.ja.json"]);
 
@@ -201,6 +201,7 @@ function commandFor(job) {
   }
   if (job.kind === "h2h") return ["server.js", ["--build-head-to-head-index"]];
   if (job.kind === "audit") return ["server.js", ["--archive-worker-audit"]];
+  if (job.kind === "names") return ["server.js", ["--archive-worker-names"]];
   return ["server.js", ["--archive-worker-events", "--event", job.eventIds.join(",")]];
 }
 async function runChild(job) {
@@ -348,7 +349,8 @@ async function runOnce(state, api = {}) {
     persist(state);
     return;
   }
-  const job = jobs.find(({ id }) => !state.jobRetries[id] || +date >= state.jobRetries[id].at);
+  const eligible = ({ id }) => !state.jobRetries[id] || +date >= state.jobRetries[id].at;
+  const job = jobs.find((entry) => entry.kind !== "names" && eligible(entry)) || jobs.find(eligible);
   if (job) {
     if (await executeJob(job)) delete state.jobRetries[job.id];
     else state.jobRetries[job.id] = { at: Date.now() + RETRY_MS };
@@ -362,6 +364,7 @@ async function main() {
   if (state.deployment !== COMMIT) {
     state.deployment = COMMIT;
     delete state.nightlyRetry;
+    state.jobRetries = {};
   }
   console.info("[archive-worker] watching production archive queue");
   while (true) {

@@ -336,6 +336,7 @@ function createArchiveWorkerTransport(options) {
           } catch (error) { await fsp.rm(dir, { recursive: true, force: true }); throw error; }
           stages.set(id, {
             dir, revision: body.revision, epoch, files: desired, received: new Set(), uploading: new Set(),
+            retiredNames: [...removed, ...[...replaceShards].map((name) => `${DELTA_DIR}/${name}`)],
             touchedAt: Date.now(),
           });
           return json(res, 200, { id });
@@ -392,7 +393,7 @@ function createArchiveWorkerTransport(options) {
             fs.rmSync(next, { force: true });
           }
           stages.delete(id);
-          if (onPublish) onPublish(release, changed);
+          if (onPublish) onPublish(release, [...changed, ...stage.retiredNames]);
           // Keep the previous generation and the original, non-versioned archives.
           void Promise.all(oldReleases
             .filter((name) => /^release-[a-f0-9]{36}$/.test(name))
