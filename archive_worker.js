@@ -6,7 +6,7 @@ const crypto = require("node:crypto");
 const readline = require("node:readline");
 const { spawn } = require("node:child_process");
 const { pipeline } = require("node:stream/promises");
-const { fileStamp, listArchiveFiles } = require("./archive_worker_transport");
+const { DELTA_DIR, SHARD_KINDS, fileStamp, listArchiveFiles, listShardDirectories, listChangedShardFiles } = require("./archive_worker_transport");
 
 const BASE = path.resolve(process.env.DATA_DIR || "/var/data");
 const WEB_BASE = path.join(BASE, ".record-worker", "current");
@@ -105,9 +105,48 @@ async function rpcJson(route, options) { return (await rpc(route, options)).json
 function postJson(route, body, timeoutMs) {
   return rpcJson(route, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), timeoutMs });
 }
+
+async function restoreShards(state, manifest) {
+  const local = await listShardDirectories(WEB_BASE);
+  if (state.shardsVersion === manifest.shardsVersion && state.shardsLocalVersion === local.version) return local;
+  const response = await rpc(`/shards?version=${encodeURIComponent(manifest.shardsVersion)}`, { timeoutMs: 300_000 });
+  const deltaDir = localPath(DELTA_DIR);
+  const staging = `${deltaDir}.download`;
+  await fs.promises.rm(staging, { recursive: true, force: true });
+  await Promise.all(SHARD_KINDS.map((kind) => fs.promises.rm(path.join(deltaDir, kind), { recursive: true, force: true })));
+  if (response.status !== 204) {
+    console.info(`[archive-worker] syncing ${manifest.shardDirectories} H2H shard directories`);
+    await fs.promises.mkdir(staging, { recursive: true });
+    const tar = spawn("tar", ["-xf", "-", "-C", staging], { stdio: ["pipe", "ignore", "ignore"] });
+    const done = new Promise((resolve, reject) => {
+      tar.once("error", reject);
+      tar.once("close", (code) => code === 0 ? resolve() : reject(new Error("shard extraction failed")));
+    });
+    try {
+      await Promise.all([done, pipeline(response.body, tar.stdin)]);
+      const imported = await listShardDirectories(WEB_BASE, staging);
+      if (imported.dirs.size !== manifest.shardDirectories) throw new Error("Incomplete H2H shard snapshot");
+      fs.mkdirSync(deltaDir, { recursive: true });
+      for (const kind of SHARD_KINDS) {
+        await fs.promises.rename(path.join(staging, kind), path.join(deltaDir, kind)).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+        });
+      }
+    } finally {
+      if (tar.exitCode === null) tar.kill();
+      await fs.promises.rm(staging, { recursive: true, force: true });
+    }
+  }
+  const synced = await listShardDirectories(WEB_BASE);
+  state.shardsVersion = manifest.shardsVersion;
+  state.shardsLocalVersion = synced.version;
+  return synced;
+}
+
 async function restoreSnapshot(state) {
   const manifest = await rpcJson("/manifest", { timeoutMs: 120_000 });
-  if (!manifest || typeof manifest.revision !== "string" || !Array.isArray(manifest.files)) throw new Error("Invalid Web manifest");
+  if (!manifest || typeof manifest.revision !== "string" || typeof manifest.shardsVersion !== "string" || !Array.isArray(manifest.files)) throw new Error("Invalid Web manifest");
+  const shards = await restoreShards(state, manifest);
   const desired = new Map(manifest.files.map((f) => [safeName(f.name), f]));
   const local = new Map((await listArchiveFiles(WEB_BASE)).files.map((file) => [file.name, file]));
   for (const name of local.keys()) if (!desired.has(name)) fs.rmSync(localPath(name), { force: true });
@@ -133,7 +172,7 @@ async function restoreSnapshot(state) {
   }
   for (const key of Object.keys(state.tokens)) if (!desired.has(key)) delete state.tokens[key];
   saveState(state);
-  return { revision: manifest.revision, localFiles: (await listArchiveFiles(WEB_BASE)).files, downloaded };
+  return { revision: manifest.revision, localFiles: (await listArchiveFiles(WEB_BASE)).files, shards, downloaded };
 }
 function validateJob(job) {
   if (!job || typeof job.id !== "string" || !VALID_KINDS.has(job.kind)) return false;
@@ -211,7 +250,7 @@ function validateDerivedOutput(job, result) {
   }
   return fs.existsSync(localPath("wtt-archive-index.json"));
 }
-async function publishChanges(baseline) {
+async function publishChanges(baseline, state = {}) {
   const { files } = await listArchiveFiles(WEB_BASE);
   const before = new Map(baseline.localFiles.map((f) => [f.name, f]));
   const changed = [];
@@ -223,11 +262,16 @@ async function publishChanges(baseline) {
   const remaining = new Set(files.map((file) => file.name));
   const remove = [...before.keys()].filter((name) => !remaining.has(name) && !CONFIG_FILES.has(name) &&
     !/^(?:wtt|ittf)-records\//.test(name));
-  if (!changed.length && !remove.length) return 0;
+  const shards = await listShardDirectories(WEB_BASE);
+  const replaceShards = new Set([...shards.dirs].filter(([name, stamp]) => baseline.shards.dirs.get(name) !== stamp).map(([name]) => name));
+  for (const name of baseline.shards.dirs.keys()) if (!shards.dirs.has(name)) replaceShards.add(name);
+  const shardFiles = await listChangedShardFiles(WEB_BASE, [...replaceShards].filter((name) => shards.dirs.has(name)));
+  for (const file of shardFiles) changed.push({ ...file, sha256: await digestFile(localPath(file.name)) });
+  if (!changed.length && !remove.length && !replaceShards.size) return 0;
   // Recompute on a stale revision; a delta built against it must not be rebased.
   let stage;
   try {
-    stage = await postJson("/stage", { revision: baseline.revision, files: changed, remove }, 120_000);
+    stage = await postJson("/stage", { revision: baseline.revision, files: changed, remove, replaceShards: [...replaceShards] }, 120_000);
     for (const file of changed) {
       const body = fs.createReadStream(localPath(file.name));
       const response = await rpc(`/stage/file?id=${encodeURIComponent(stage.id)}&name=${encodeURIComponent(file.name)}`, {
@@ -237,7 +281,10 @@ async function publishChanges(baseline) {
     }
     for (let attempt = 0; ; attempt += 1) {
       try {
-        await postJson("/commit", { id: stage.id }, 120_000);
+        const committed = await postJson("/commit", { id: stage.id }, 120_000);
+        state.shardsVersion = committed.shardsVersion;
+        state.shardsLocalVersion = shards.version;
+        saveState(state);
         return changed.length + remove.length;
       } catch (error) {
         if (error.code !== "ARCHIVE_BUSY" || attempt >= 19) throw error;
@@ -261,7 +308,7 @@ async function processJob(job, state) {
     const result = await runChild(job);
     if (!validateDerivedOutput(job, result)) throw new Error(`Job ${job.id} exited ${result.code} or produced invalid derived output`);
     await progress("publishing");
-    const published = await publishChanges(baseline);
+    const published = await publishChanges(baseline, state);
     const message = `Published ${published} file(s)${result.summary ? `; ${result.summary}` : ""}`;
     await postJson("/report", { ...meta, status: "complete", message });
     console.info(`[archive-worker] ${meta.kind}: ${message}`);
@@ -312,6 +359,10 @@ async function main() {
   fs.mkdirSync(BASE, { recursive: true });
   fs.mkdirSync(WEB_BASE, { recursive: true });
   const state = loadState();
+  if (state.deployment !== COMMIT) {
+    state.deployment = COMMIT;
+    delete state.nightlyRetry;
+  }
   console.info("[archive-worker] watching production archive queue");
   while (true) {
     try { await runOnce(state); }

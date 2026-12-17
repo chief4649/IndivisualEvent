@@ -84,6 +84,12 @@ test("a separate worker mirrors config, preserves originals and publishes change
   await fs.writeFile(path.join(dataDir, "rules.json"), "original-rules");
   await fs.mkdir(path.join(dataDir, "player-records-index"));
   await fs.writeFile(path.join(dataDir, "player-records-index", "obsolete.json"), "obsolete");
+  const delta = "player-records-index/head-to-head-delta";
+  for (const [name, contents] of [["pairs/3216", "old-pair"], ["pairs/2222", "unchanged"], ["player-record-shards/TTE3210", "player"]]) {
+    const dir = path.join(dataDir, delta, name);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, "first.jsonl"), contents);
+  }
   await execFile(process.execPath, ["-e", `
     const fs = require("node:fs/promises");
     const path = require("node:path");
@@ -96,7 +102,17 @@ test("a separate worker mirrors config, preserves originals and publishes change
       assert.equal((await restoreSnapshot(state)).downloaded, 4);
       const baseline = await restoreSnapshot(state);
       assert.equal(baseline.downloaded, 0);
+      assert.equal(baseline.shards.dirs.size, 3);
       assert.equal(await fs.readFile(path.join(root, "rules.json"), "utf8"), "original-rules");
+      const delta = path.join(root, "player-records-index/head-to-head-delta");
+      const replace = path.join(delta, "pairs/3216");
+      const unchanged = path.join(delta, "pairs/2222");
+      const unchangedInode = (await fs.stat(unchanged)).ino;
+      assert.equal(await fs.readFile(path.join(replace, "first.jsonl"), "utf8"), "old-pair");
+      await fs.mkdir(replace + ".next");
+      await fs.writeFile(path.join(replace + ".next", "second.jsonl"), "new-pair");
+      await fs.rm(replace, { recursive: true });
+      await fs.rename(replace + ".next", replace);
       const index = path.join(root, "wtt-archive-index.json");
       const mtime = (await fs.stat(index)).mtimeMs / 1000;
       await fs.writeFile(index + ".next", "new-index");
@@ -104,7 +120,9 @@ test("a separate worker mirrors config, preserves originals and publishes change
       await fs.rename(index + ".next", index);
       await fs.unlink(path.join(root, "player-records-index", "obsolete.json"));
       await fs.unlink(path.join(root, "wtt-records", "3216.json"));
-      assert.equal(await publishChanges(baseline), 2);
+      assert.equal(await publishChanges(baseline, state), 3);
+      await restoreSnapshot(state);
+      assert.equal((await fs.stat(unchanged)).ino, unchangedInode);
     })().catch((error) => { console.error(error); process.exitCode = 1; });
   `], { cwd: path.join(__dirname, ".."), env: {
     ...process.env, DATA_DIR: workerDir, RENDER_GIT_COMMIT: "deploy-1",
@@ -114,4 +132,8 @@ test("a separate worker mirrors config, preserves originals and publishes change
   await assert.rejects(fs.stat(path.join(root, "player-records-index", "obsolete.json")), { code: "ENOENT" });
   assert.equal(await fs.readFile(path.join(root, "wtt-records", "3216.json"), "utf8"), "keep-original");
   assert.equal(await fs.readFile(path.join(dataDir, "rules.json"), "utf8"), "original-rules");
+  assert.equal(await fs.readFile(path.join(root, delta, "pairs/3216/second.jsonl"), "utf8"), "new-pair");
+  await assert.rejects(fs.stat(path.join(root, delta, "pairs/3216/first.jsonl")), { code: "ENOENT" });
+  assert.equal(await fs.readFile(path.join(root, delta, "pairs/2222/first.jsonl"), "utf8"), "unchanged");
+  assert.equal(await fs.readFile(path.join(root, delta, "player-record-shards/TTE3210/first.jsonl"), "utf8"), "player");
 });

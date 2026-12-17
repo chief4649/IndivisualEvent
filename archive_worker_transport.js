@@ -4,14 +4,21 @@ const fs = require("node:fs");
 const fsp = fs.promises;
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { execFile, spawn } = require("node:child_process");
 const { pipeline } = require("node:stream/promises");
 const { Transform } = require("node:stream");
+const { promisify } = require("node:util");
+
+const execFileAsync = promisify(execFile);
 
 const ROOT_FILES = new Set(["wtt-archive-index.json", "wtt-date-index.json", "wtt-search-index.json", "ittf-event-index.json", "event-names.json", "ittf-para-calendar.json", "wtt-crawl-status.json"]);
 const ROOT_DIRS = new Set(["wtt-records", "wtt-records-slim", "ittf-records", "ittf-records-slim", "player-records-index"]);
 const CACHE_DIRS = new Set([".cache/event-category-index", ".cache/wtt-output-archive-proofs"]);
 const CACHE_FILES = new Set([".cache/match-coverage-status.json", ".cache/wtt-record-source-resolutions.json"]);
 const CONFIG_FILES = new Set(["translations.ja.json", "rules.json"]);
+const DELTA_DIR = "player-records-index/head-to-head-delta";
+const SHARD_KINDS = ["pairs", "player-record-shards"];
+const MAX_SHARD_DIRS = 8192;
 const MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
 const MAX_FILES = 30000;
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
@@ -58,6 +65,51 @@ function fileStamp(stat) {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
 }
 
+function shardDirectory(name) {
+  const match = /^(pairs|player-record-shards)\/(?:TTE)?\d+$/.exec(name);
+  return match ? match[1] : null;
+}
+
+async function listShardDirectories(root, deltaDir = path.join(root, DELTA_DIR)) {
+  const dirs = new Map();
+  for (const kind of SHARD_KINDS) {
+    const parent = path.join(deltaDir, kind);
+    const entries = await fsp.readdir(parent, { withFileTypes: true }).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const names = entries.map((entry) => `${kind}/${entry.name}`).filter(shardDirectory).sort();
+    if (dirs.size + names.length > MAX_SHARD_DIRS) throw httpError(413, "too many shard directories");
+    for (let offset = 0; offset < names.length; offset += 32) {
+      const batch = await Promise.all(names.slice(offset, offset + 32).map(async (name) => {
+        const stat = await fsp.lstat(path.join(deltaDir, name)).catch((error) => {
+          if (error.code !== "ENOENT") throw error;
+          return null;
+        });
+        return stat?.isDirectory() ? [name, fileStamp(stat)] : null;
+      }));
+      for (const entry of batch) if (entry) dirs.set(...entry);
+    }
+  }
+  const version = crypto.createHash("sha256").update(JSON.stringify([...dirs])).digest("hex");
+  return { dirs, version };
+}
+
+async function listChangedShardFiles(root, directories) {
+  const files = [];
+  for (const dir of directories) {
+    const name = `${DELTA_DIR}/${dir}`;
+    const entries = await fsp.readdir(path.join(root, name), { withFileTypes: true });
+    for (const entry of entries) {
+      const fileName = `${name}/${entry.name}`;
+      if (!entry.isFile() || !safeName(fileName)) continue;
+      const stat = await fsp.stat(path.join(root, fileName));
+      files.push({ name: fileName, size: stat.size, mtimeMs: stat.mtimeMs });
+    }
+  }
+  return files;
+}
+
 async function walk(root) {
   const found = [];
   async function visit(dir, rel) {
@@ -68,6 +120,8 @@ async function walk(root) {
       const full = path.join(dir, entry.name);
       if (entry.isSymbolicLink()) continue;
       if (entry.isDirectory()) {
+        if (rel === DELTA_DIR && SHARD_KINDS.includes(entry.name)) continue;
+        if (rel === "player-records-index" && entry.name.includes(".tmp-")) continue;
         if ((!rel.length && (ROOT_DIRS.has(name) || name === ".cache")) ||
             ROOT_DIRS.has(name.split("/")[0]) || CACHE_DIRS.has(name) ||
             [...CACHE_DIRS].some((dir) => name.startsWith(`${dir}/`))) {
@@ -83,7 +137,9 @@ async function walk(root) {
 }
 
 async function listArchiveFiles(root, configRoot = root) {
-  const entries = await walk(await fsp.realpath(root));
+  const current = await fsp.realpath(root);
+  const entries = await walk(current);
+  const shards = await listShardDirectories(current);
   for (const config of CONFIG_FILES) {
     const full = path.join(configRoot, config);
     try { const st = await fsp.lstat(full); if (st.isFile() && !st.isSymbolicLink()) entries.push({ name: config, full }); } catch (e) { if (e.code !== "ENOENT") throw e; }
@@ -103,7 +159,54 @@ async function listArchiveFiles(root, configRoot = root) {
       tokens.push(`${file.name}\0${file.stamp}`);
     }
   }
-  return { revision: crypto.createHash("sha256").update(tokens.join("\n")).digest("hex"), files };
+  return {
+    revision: crypto.createHash("sha256").update(shards.version).update(tokens.join("\n")).digest("hex"),
+    files, shardsVersion: shards.version, shardDirectories: shards.dirs.size,
+  };
+}
+
+async function cloneShardDirectories(source, target, directories, replaced) {
+  for (const kind of SHARD_KINDS) {
+    const names = [...directories.keys()].filter((name) => shardDirectory(name) === kind && !replaced.has(name));
+    if (!names.length) continue;
+    const targetDir = path.join(target, DELTA_DIR, kind);
+    await fsp.mkdir(targetDir, { recursive: true });
+    if (process.platform === "linux") {
+      for (let offset = 0; offset < names.length; offset += 200) {
+        await execFileAsync("nice", ["-n", "10", "cp", "-al", ...names.slice(offset, offset + 200)
+          .map((name) => path.join(source, DELTA_DIR, name)), targetDir], { timeout: 90_000 });
+      }
+    } else {
+      for (const name of names) {
+        const from = path.join(source, DELTA_DIR, name);
+        const to = path.join(target, DELTA_DIR, name);
+        await fsp.mkdir(to);
+        for (const entry of await fsp.readdir(from, { withFileTypes: true })) {
+          if (entry.isFile()) await fsp.link(path.join(from, entry.name), path.join(to, entry.name));
+        }
+      }
+    }
+  }
+}
+
+async function streamShards(root, res, version) {
+  const { dirs, version: current } = await listShardDirectories(root);
+  if (current !== version) throw httpError(409, "shards changed");
+  if (dirs.size === 0) { res.writeHead(204); res.end(); return; }
+  const tar = spawn("nice", ["-n", "10", "tar", "-cf", "-", "-C", path.join(root, DELTA_DIR), ...dirs.keys()], {
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const done = new Promise((resolve, reject) => {
+    tar.once("error", reject);
+    tar.once("close", (code) => code === 0 ? resolve() : reject(new Error("shard export failed")));
+  });
+  res.writeHead(200, { "content-type": "application/x-tar", "cache-control": "no-store" });
+  try {
+    await Promise.all([done, pipeline(tar.stdout, res, { end: false })]);
+    res.end();
+  } finally {
+    if (tar.exitCode === null) tar.kill();
+  }
 }
 
 function createArchiveWorkerTransport(options) {
@@ -156,6 +259,9 @@ function createArchiveWorkerTransport(options) {
       if (req.method === "GET" && url.pathname === "/state") return json(res, 200, await getState());
       if (req.method === "POST" && url.pathname === "/report") return json(res, 200, await report(await readJson(req)));
       if (req.method === "GET" && url.pathname === "/manifest") return json(res, 200, await listArchiveFiles(current, base));
+      if (req.method === "GET" && url.pathname === "/shards") {
+        return await streamShards(await fsp.realpath(current), res, url.searchParams.get("version"));
+      }
       if (req.method === "GET" && url.pathname === "/file") {
         const name = url.searchParams.get("name"); const stamp = url.searchParams.get("stamp");
         if (!safeName(name) && !CONFIG_FILES.has(name)) throw httpError(400, "invalid archive name");
@@ -183,9 +289,17 @@ function createArchiveWorkerTransport(options) {
           const body = await readJson(req); const manifest = await listArchiveFiles(current, base);
           if (!body || body.revision !== manifest.revision) throw httpError(409, "stale revision");
           if (!Array.isArray(body.files) || body.files.length > maxFiles || !Array.isArray(body.remove) || body.remove.length > maxFiles) throw httpError(400, "invalid manifest");
+          const replacementList = body.replaceShards || [];
+          if (!Array.isArray(replacementList) || replacementList.length > MAX_SHARD_DIRS ||
+              !replacementList.every((name) => typeof name === "string" && shardDirectory(name))) throw httpError(400, "invalid shard directories");
+          const replaceShards = new Set(replacementList);
           const desired = new Map(); let total = 0;
           for (const f of body.files) {
             if (!f || !safeName(f.name) || CONFIG_FILES.has(f.name) || desired.has(f.name) || !Number.isSafeInteger(f.size) || f.size < 0 || f.size > maxFileBytes || !Number.isFinite(f.mtimeMs) || !/^[a-f0-9]{64}$/.test(f.sha256)) throw httpError(400, "invalid file entry");
+            const relative = path.relative(DELTA_DIR, f.name);
+            if (SHARD_KINDS.includes(relative.split(path.sep)[0]) && !replaceShards.has(path.dirname(relative))) {
+              throw httpError(400, "a shard upload must replace its event directory");
+            }
             total += f.size;
             if (total > maxTotalBytes) throw httpError(413, "archive exceeds disk bound");
             desired.set(f.name, f);
@@ -208,6 +322,8 @@ function createArchiveWorkerTransport(options) {
           const dir = path.join(releases, `stage-${id}`); await fsp.mkdir(dir);
           try {
             const source = await fsp.realpath(current);
+            const { dirs } = await listShardDirectories(source);
+            await cloneShardDirectories(source, dir, dirs, replaceShards);
             for (let offset = 0; offset < unchanged.length; offset += 16) {
               const linked = await Promise.allSettled(unchanged.slice(offset, offset + 16).map(async ({ name }) => {
                 await ensureParents(dir, name);
@@ -259,6 +375,7 @@ function createArchiveWorkerTransport(options) {
           const changed = [...stage.files.keys()];
           if (prepare && !stage.prepared) await prepare(stage.dir, changed);
           stage.prepared = true;
+          const publishedShards = await listShardDirectories(stage.dir);
           const oldReleases = await fsp.readdir(releases);
           const latest = await listArchiveFiles(current, base);
           if (latest.revision !== stage.revision || getEpoch() !== stage.epoch) throw httpError(409, "stale generation");
@@ -282,7 +399,7 @@ function createArchiveWorkerTransport(options) {
             .map((name) => path.join(releases, name))
             .filter((dir) => dir !== previous)
             .map((dir) => fsp.rm(dir, { recursive: true, force: true }))).catch(() => {});
-          return json(res, 200, { ok: true });
+          return json(res, 200, { ok: true, shardsVersion: publishedShards.version });
         } finally { stage.committing = false; }
       }
       if (req.method === "POST" && url.pathname === "/cancel") {
@@ -300,4 +417,7 @@ function createArchiveWorkerTransport(options) {
   return handler;
 }
 
-module.exports = { fileStamp, initializeArchiveRoot, listArchiveFiles, createArchiveWorkerTransport };
+module.exports = {
+  DELTA_DIR, SHARD_KINDS, fileStamp, initializeArchiveRoot, listArchiveFiles, listShardDirectories,
+  listChangedShardFiles, createArchiveWorkerTransport,
+};

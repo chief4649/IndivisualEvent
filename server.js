@@ -8649,7 +8649,7 @@ async function applyHeadToHeadDeltaOverlay(indexState) {
       if (!HEAD_TO_HEAD_QUERY_ONLY) {
         Object.assign(indexState.index.recordAliases, delta.recordAliases || {});
         if (delta.playerRecordMatchShardDir) {
-          playerRecordShardEventDirs.push({ eventId, dir: delta.playerRecordMatchShardDir });
+          playerRecordShardEventDirs.push({ eventId, dir: path.join(HEAD_TO_HEAD_DELTA_INDEX_DIR, "player-record-shards", eventId) });
         }
       }
     } catch {
