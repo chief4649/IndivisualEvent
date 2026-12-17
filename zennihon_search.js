@@ -7,7 +7,7 @@ const { normalizeZennihonEventId } = require("./zennihon_live_results");
 const { halfwidthAffiliation } = require("./affiliation_display");
 
 const ZENNIHON_INDEX_FILE = "player-records-index/zennihon-singles.sqlite";
-const VERSION = 3;
+const VERSION = 4;
 const MAX_CAREER_GAP_YEARS = 2;
 const CATEGORIES = new Map([
   ["MS", "男子シングルス"], ["WS", "女子シングルス"],
@@ -81,6 +81,13 @@ function careerGroup(player, conflictedNames) {
 }
 
 function buildCareerPeriods(rows, conflictedNames) {
+  // Exact, reviewed exceptions for known career moves: name key -> year/org pairs.
+  const CAREER_LINK_ALLOW_LIST = new Map([
+    [JSON.stringify(["women", identityText("田崎彩織")]), [
+      [2012, identityText("正智深谷高")],
+      [2015, identityText("筑波大")],
+    ]],
+  ]);
   const names = new Map();
   for (const { event, players } of rows) {
     const year = Number(event.slice(0, 4));
@@ -120,6 +127,10 @@ function buildCareerPeriods(rows, conflictedNames) {
         }
       }
       previous = year;
+    }
+    const allowedLinks = CAREER_LINK_ALLOW_LIST.get(group);
+    if (allowedLinks?.every(([year, org]) => years.get(year)?.has(org))) {
+      join(allowedLinks[0][0], allowedLinks[1][0]);
     }
     careers.set(group, new Map(ordered.map((year) => [year, root(year)])));
   }

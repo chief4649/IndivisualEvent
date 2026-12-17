@@ -127,6 +127,38 @@ test("does not join isolated careers or reuse an ambiguous school's identity acr
   assert.ok(isolated.every((p) => p.entryLabel === "同名要確認"));
 });
 
+test("links Tasaki's confirmed school and university entries for both career and H2H", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const name = "田崎 彩織";
+  const highSchool = player("11", name, "正智深谷高");
+  const university = player("12", name, "筑波大");
+  const opponent = player("13", "対戦 選手", "乙クラブ");
+  const entry = (year, number, competitors) => match(year, number, competitors, {
+    categoryName: "Women Singles", gender: "women", documentCode: `WS+WS${number}`,
+  });
+  await write("2011", [entry("2011", 401, [highSchool, opponent])]);
+  await write("2012", [entry("2012", 401, [highSchool, opponent])]);
+  await write("2015", [entry("2015", 401, [opponent, university])]);
+  await buildZennihonSearchIndex(options);
+
+  const candidates = query("search", { q: name }).payload.results;
+  assert.equal(candidates.length, 1);
+  const [tasaki] = candidates;
+  const other = query("search", { q: opponent.name }).payload.results[0];
+  const records = query("records", { playerId: tasaki.playerId }).payload;
+  assert.deepEqual(records.events.map(({ event, playerOrgs }) => [event, playerOrgs]), [
+    ["2015", ["筑波大"]], ["2012", ["正智深谷高"]], ["2011", ["正智深谷高"]],
+  ]);
+  const h2h = query("head-to-head", { playerAId: tasaki.playerId, playerBId: other.playerId }).payload;
+  assert.deepEqual(h2h.summary, { playerAWins: 2, playerBWins: 1, totalMatches: 3 });
+  assert.match(h2h.events[0].matchGroups[0].matches[0].line, /田崎彩織（筑波大）/);
+  assert.match(h2h.events[2].matchGroups[0].matches[0].line, /田崎彩織（正智深谷高）/);
+
+  await write("2015", [entry("2015", 401, [opponent, player("12", name, "別大学")])]);
+  await buildZennihonSearchIndex(options);
+  assert.equal(query("search", { q: name }).payload.results.length, 2);
+});
+
 test("publishes additional live results atomically without replacing historical archives", async (t) => {
   const { options, search, write, query } = await fixture(t);
   assert.equal(query("search", { q: a.name }).status, 503);
