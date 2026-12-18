@@ -235,6 +235,76 @@ test("links confirmed Omoda entries across the gap to her later All Japan result
   }
 });
 
+test("reviewed character variants use the latest edition spelling in both search views", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const opponent = player("90", "対戦 選手", "乙クラブ");
+  const records = [
+    ["2012", player("1", "斎藤 駿介", "新潟産業大附属高")],
+    ["2013", player("2", "齋藤 駿介", "新潟産業大附属高")],
+    ["2018", player("3", "齊藤 駿介", "新潟産業大")],
+  ];
+  for (const [year, entrant] of records) {
+    await write(year, [match(year, 401, year === "2013" ? [opponent, entrant] : [entrant, opponent])]);
+  }
+  const source = path.join(options.archiveDir, "2012.json");
+  const original = await fs.readFile(source);
+  await buildZennihonSearchIndex(options);
+
+  const candidate = query("search", { q: "齊藤駿介" }).payload.results[0];
+  assert.equal(candidate.name, "齊藤 駿介");
+  for (const [, { name }] of records) {
+    assert.deepEqual(query("search", { q: name }).payload.results, [candidate]);
+  }
+  const career = query("records", { playerId: candidate.playerId }).payload;
+  const opponentId = query("search", { q: opponent.name }).payload.results[0].playerId;
+  const h2h = query("head-to-head", { playerAId: candidate.playerId, playerBId: opponentId }).payload;
+  const lines = (result) => result.events.map(({ matchGroups }) => matchGroups[0].matches[0].line);
+  assert.deepEqual(lines(career), [
+    "齊藤駿介（新潟産業大）　4,-8,9,6　対戦選手（乙クラブ）",
+    "対戦選手（乙クラブ）　4,-8,9,6　齊藤駿介（新潟産業大附属高）",
+    "齊藤駿介（新潟産業大附属高）　4,-8,9,6　対戦選手（乙クラブ）",
+  ]);
+  assert.deepEqual(lines(h2h), lines(career));
+  assert.deepEqual(h2h.summary, { playerAWins: 2, playerBWins: 1, totalMatches: 3 });
+  assert.deepEqual(await fs.readFile(source), original);
+});
+
+test("later records of distinct entrants in the same draw keep a reviewed link from joining them", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const club = "心成卓球クラブ";
+  const older = player("1", "大城 晏菜", club);
+  const recent = player("2", "仲里 晏菜", club);
+  const entry = (year, number, competitors) => match(year, number, competitors, {
+    documentCode: `WS+WS${number}`, gender: "women", categoryName: "Women Singles",
+  });
+  await write("2023", [entry("2023", 101, [older, a])]);
+  await write("2025", [entry("2025", 101, [recent, a])]);
+  await buildZennihonSearchIndex(options);
+  const id = (q) => query("search", { q }).payload.results[0].playerId;
+  assert.equal(id(older.name), id(recent.name));
+
+  await write("2025", [entry("2025", 101, [recent, a]), entry("2025", 201, [older, d])]);
+  await buildZennihonSearchIndex(options);
+  assert.notEqual(id(older.name), id(recent.name));
+});
+
+test("the two excluded review groups remain distinct even with the same affiliation", async (t) => {
+  const { options, write, query } = await fixture(t);
+  const entry = (year, name, org, category) => match(year, 401, [player("1", name, org), d], {
+    documentCode: `${category}+${category}401`, gender: "women", categoryName: category,
+  });
+  for (const [year, name, org, category] of [
+    ["2011", "金子 瑞希", "和洋国府台女子高", "JG"],
+    ["2012", "日吉 瑞希", "和洋国府台女子高", "JG"],
+    ["2019", "枝松 亜実", "専修大", "WS"],
+    ["2020", "加藤 亜実", "専修大", "WS"],
+  ]) await write(year, [entry(year, name, org, category)]);
+  await buildZennihonSearchIndex(options);
+  const id = (q) => query("search", { q }).payload.results[0].playerId;
+  assert.notEqual(id("金子瑞希"), id("日吉瑞希"));
+  assert.notEqual(id("枝松亜実"), id("加藤亜実"));
+});
+
 test("publishes additional live results atomically without replacing historical archives", async (t) => {
   const { options, search, write, query } = await fixture(t);
   assert.equal(query("search", { q: a.name }).status, 503);

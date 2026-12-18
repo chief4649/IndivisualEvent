@@ -23,7 +23,7 @@ COPY archive_worker.js archive_worker_transport.js archive_worker_queue.js archi
 COPY import_ettu_history.js ./
 COPY update_wtt_event_indexes.js ./
 COPY export_zennihon_archives.js ./
-COPY zennihon_live_results.js zennihon_search.js ./
+COPY zennihon_live_results.js zennihon_search.js zennihon_identity_links.json ./
 COPY export_wtt_archive.js ./
 COPY crawl_wtt_archives.js ./
 COPY fetch_wtt_calendar_dates.js ./

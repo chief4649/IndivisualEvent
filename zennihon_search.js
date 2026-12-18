@@ -5,14 +5,11 @@ const path = require("node:path");
 const { createHash } = require("node:crypto");
 const { normalizeZennihonEventId } = require("./zennihon_live_results");
 const { halfwidthAffiliation } = require("./affiliation_display");
+const reviewedLinks = require("./zennihon_identity_links.json");
 
 const ZENNIHON_INDEX_FILE = "player-records-index/zennihon-singles.sqlite";
-const VERSION = 5;
+const VERSION = 6;
 const MAX_CAREER_GAP_YEARS = 2;
-// Match the confirmed name change to specific career records, not everyone with either name.
-const REVIEWED_NAME_CHANGES = [
-  [["men", "岡本翼", 2024, "木下アカデミー"], ["men", "島田翼", 2025, "野田学園高"]],
-];
 const CATEGORIES = new Map([
   ["MS", "男子シングルス"], ["WS", "女子シングルス"],
   ["JB", "ジュニア男子"], ["JG", "ジュニア女子"],
@@ -21,6 +18,8 @@ const hash = (value) => createHash("sha256").update(value).digest("hex");
 const identityText = (value) => String(value || "").normalize("NFC").replace(/\s+/gu, "");
 const nameIdentity = (gender, name) => JSON.stringify([gender, identityText(name)]);
 const searchText = (value) => identityText(String(value || "").normalize("NFKC")).toLowerCase();
+const variantNames = new Set(reviewedLinks.variants.flatMap(([gender, ...anchors]) =>
+  anchors.map(([, name]) => nameIdentity(gender, name))));
 const editionId = (filename) => {
   const event = filename.match(/^(.+)\.json$/)?.[1] || "";
   return normalizeZennihonEventId(event) === event ? event : "";
@@ -86,17 +85,6 @@ function careerGroup(player, conflictedNames) {
 }
 
 function buildCareerPeriods(rows, conflictedNames) {
-  // Exact, reviewed exceptions for known career moves: name key -> year/org pairs.
-  const CAREER_LINK_ALLOW_LIST = new Map([
-    [nameIdentity("women", "田崎彩織"), [
-      [2012, identityText("正智深谷高")],
-      [2015, identityText("筑波大")],
-    ]],
-    [nameIdentity("women", "面田采巳"), [
-      [2016, identityText("卓栄Kid's")],
-      [2019, identityText("ミキハウスJSC")],
-    ]],
-  ]);
   const names = new Map();
   for (const { event, players } of rows) {
     const year = Number(event.slice(0, 4));
@@ -137,35 +125,76 @@ function buildCareerPeriods(rows, conflictedNames) {
       }
       previous = year;
     }
-    const allowedLinks = CAREER_LINK_ALLOW_LIST.get(group);
-    if (allowedLinks?.every(([year, org]) => years.get(year)?.has(org))) {
-      join(allowedLinks[0][0], allowedLinks[1][0]);
-    }
     careers.set(group, new Map(ordered.map((year) => [year, root(year)])));
   }
   return careers;
 }
 
-function reviewedIdentityLinks(rows, conflictedNames) {
+function resolveReviewedLinks(rows) {
   const anchorKey = (nameKey, year, orgKey) => JSON.stringify([nameKey, year, orgKey]);
-  const pairs = REVIEWED_NAME_CHANGES.map((pair) => pair.map(([gender, name, year, org]) =>
-    anchorKey(nameIdentity(gender, name), year, identityText(org))));
-  const anchors = new Map(pairs.flat().map((key) => [key, null]));
+  // The tuples are ordered oldest first, so the existing oldest career ID is retained.
+  const specs = [false, true].flatMap((variant) => reviewedLinks[variant ? "variants" : "careers"]
+    .map(([gender, ...anchors]) => ({
+      variant, keys: anchors.map(([year, name, org]) => anchorKey(nameIdentity(gender, name), year, identityText(org))),
+    })));
+  const anchors = new Map(specs.flatMap(({ keys }) => keys.map((key) => [key, new Set()])));
   for (const { event, players, ids } of rows) {
     const year = Number(event.slice(0, 4));
     players.forEach((player, side) => {
-      if (!player?.orgKey || conflictedNames.has(player.nameKey)) return;
-      const key = anchorKey(player.nameKey, year, player.orgKey);
-      if (anchors.has(key)) anchors.set(key, ids[side]);
+      if (player?.orgKey) anchors.get(anchorKey(player.nameKey, year, player.orgKey))?.add(ids[side]);
     });
   }
-  const links = new Map();
-  for (const [earlier, later] of pairs) {
-    const from = anchors.get(earlier);
-    const to = anchors.get(later);
-    if (from && to && from !== to) links.set(to, from);
+
+  const groups = [];
+  const groupById = new Map();
+  for (const { variant, keys } of specs) {
+    const hits = keys.map((key) => anchors.get(key));
+    if (hits.some((matches) => matches.size !== 1)) continue;
+    const ids = [...new Set(hits.map((matches) => matches.values().next().value))];
+    if (ids.length < 2) continue;
+    const group = { ids, variant, draws: new Map(), conflicted: false };
+    groups.push(group);
+    for (const id of ids) {
+      const previous = groupById.get(id);
+      if (previous) previous.conflicted = group.conflicted = true;
+      else groupById.set(id, group);
+    }
   }
-  return links;
+  // Later data can expose two distinct entrants despite matching an approved anchor.
+  for (const { event, category, players, ids } of rows) {
+    const draw = `${event}\0${category}`;
+    for (const [side, id] of ids.entries()) {
+      const group = groupById.get(id);
+      if (!group || group.conflicted) continue;
+      const entrant = players[side].entrant;
+      const previous = group.draws.get(draw);
+      if (!previous) group.draws.set(draw, { id, entrant });
+      else if (previous.id !== id && (!entrant || previous.entrant !== entrant || groupById.get(ids[1 - side]) === group)) {
+        group.conflicted = true;
+      }
+    }
+  }
+  const links = new Map();
+  const normalized = new Set();
+  for (const { ids: [canonicalId, ...otherIds], variant, conflicted } of groups) {
+    if (conflicted) continue;
+    for (const id of otherIds) links.set(id, canonicalId);
+    if (variant) normalized.add(canonicalId);
+  }
+  return { links, normalized };
+}
+
+function withReviewedNames(match, names) {
+  if (!names.some(Boolean)) return match;
+  return {
+    ...match,
+    competitors: match.competitors.map((competitor, side) => {
+      const name = names[side];
+      if (!name) return competitor;
+      const players = competitor.players?.length === 1 ? [{ ...competitor.players[0], name }] : competitor.players;
+      return { ...competitor, name, players };
+    }),
+  };
 }
 
 async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDir, output, translationsPath, rulesPath }) {
@@ -218,10 +247,11 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
           drawOrgEntries.set(drawOrg, player.entrant);
         }
         const winner = getWinnerIndexForMatch(match);
+        const hasVariant = players.some((player) => variantNames.has(player?.nameKey));
         rows.push({
           event, code: match.documentCode, category, players, winner,
           round: translateRoundJaForMatch(match, translations, rules, context),
-          line: formatJaIndividualMatchLine(match, translations, { omitSetCounts: true }),
+          ...(hasVariant ? { match } : { line: formatJaIndividualMatchLine(match, translations, { omitSetCounts: true }) }),
         });
         eventIds.add(event);
       }
@@ -244,7 +274,7 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
       return hash(JSON.stringify(key)).slice(0, 32);
     });
   }
-  const linkedIdentities = reviewedIdentityLinks(rows, conflictedNames);
+  const { links: linkedIdentities, normalized } = resolveReviewedLinks(rows);
   const people = new Map();
   const identitiesPerName = new Map();
   for (const row of rows) {
@@ -292,9 +322,13 @@ async function buildZennihonSearchIndex({ archiveDir, cacheDir, bundledArchiveDi
         insertPlayer.run(id, name, searchText(name), org, JSON.stringify(timeline), timeline[0].event, label);
         for (const alias of aliases) insertAlias.run(id, alias);
       }
-      rows.forEach(({ event, code, category, round, line, winner, ids }, index) => {
+      rows.forEach(({ event, code, category, round, line, match, winner, ids }, index) => {
         const pair = ids.every(Boolean) && ids[0] !== ids[1] ? [...ids].sort() : [null, null];
-        insertMatch.run(index + 1, event, code, category, round, line, ids[winner] || null, ...pair);
+        const names = match && ids.map((id) => normalized.has(id) ? people.get(id).name : null);
+        const displayLine = match
+          ? formatJaIndividualMatchLine(withReviewedNames(match, names), translations, { omitSetCounts: true })
+          : line;
+        insertMatch.run(index + 1, event, code, category, round, displayLine, ids[winner] || null, ...pair);
         for (const id of new Set(ids.filter(Boolean))) insertEntry.run(id, index + 1);
       });
       db.prepare("INSERT INTO coverage VALUES (?)").run(JSON.stringify({ revision, years: [...eventIds], matchCount: rows.length }));
